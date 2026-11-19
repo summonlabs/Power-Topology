@@ -6,7 +6,10 @@
 // and refusal to roll back below the durable floor.
 
 #include <algorithm>
+#include <chrono>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "store_support.hpp"
@@ -360,4 +363,44 @@ PT_TEST(store, store_directory_layout_is_exact) {
   PT_CHECK(contains_substring(manifest, "checksum "));
   const std::string floor_text = ptest::read_text_file(scratch.child("floor"));
   PT_CHECK(contains_substring(floor_text, "PWRT-FLOOR 1"));
+}
+
+PT_TEST(store, a_publication_waits_for_a_reader_of_the_manifest) {
+  ptest::ScratchDir scratch("store-manifest-reader");
+  auto created = ptest::create_store(scratch.path());
+  PT_REQUIRE_OK(created);
+  Store store = std::move(created.value());
+  auto first = ptest::publish_document(store, "pub-1", ptest::reference_document());
+  PT_REQUIRE_OK(first);
+
+  bool reader_opened = false;
+  bool published = false;
+  {
+    // Another tool reading the store (an inspection, a backup, a scan) holds the
+    // head manifest open while the next publication replaces it, and closes it
+    // shortly after.
+    std::ifstream reader(file_in(scratch.path(), "manifest"), std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&store, &published] {
+      published =
+          ptest::publish_document(store, "pub-2", ptest::reference_document_with_note("second")).has_value();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  PT_CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the publication
+  // after its generation file has been written.
+  PT_CHECK(published);
+  auto head = store.head();
+  PT_REQUIRE_OK(head);
+  PT_CHECK_EQ(head.value().generation().value(), std::uint64_t{2});
+  PT_CHECK(store.close().has_value());
+
+  auto reopened = ptest::open_store(scratch.path());
+  PT_REQUIRE_OK(reopened);
+  auto reopened_head = reopened.value().head();
+  PT_REQUIRE_OK(reopened_head);
+  PT_CHECK_EQ(reopened_head.value().generation().value(), std::uint64_t{2});
 }

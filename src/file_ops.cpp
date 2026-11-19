@@ -565,8 +565,27 @@ Result<void> atomic_replace(const std::string& target, const std::string& staged
   if (durable) {
     flags |= MOVEFILE_WRITE_THROUGH;
   }
-  if (MoveFileExW(wide_staged.c_str(), wide_target.c_str(), flags) == 0) {
-    return Error(ErrorCode::IoError, windows_error_text("MoveFileEx")).with_subject(target);
+  // While a reader has the target open (an inspection, a backup, an antivirus or
+  // indexing scan) the replace fails until the reader closes it, so it is
+  // retried for a bounded time (about 2 s). The target was checked above not to
+  // be a directory; a read-only target is not transient and fails at once.
+  for (int attempt = 0;; ++attempt) {
+    if (MoveFileExW(wide_staged.c_str(), wide_target.c_str(), flags) != 0) {
+      break;
+    }
+    const DWORD code = GetLastError();
+    const DWORD attributes = GetFileAttributesW(wide_target.c_str());
+    const bool read_only =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    const bool transient =
+        (code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION) &&
+        !read_only;
+    if (!transient || attempt >= 100) {
+      // The error text is read from the last error.
+      SetLastError(code);
+      return Error(ErrorCode::IoError, windows_error_text("MoveFileEx")).with_subject(target);
+    }
+    Sleep(20);
   }
   return ok();
 #else

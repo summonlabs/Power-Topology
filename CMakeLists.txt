@@ -60,8 +60,11 @@ endif()
 add_library(power_topology_sanitizers INTERFACE)
 if(POWER_TOPOLOGY_ENABLE_ASAN)
   if(MSVC)
-    target_compile_options(power_topology_sanitizers INTERFACE /fsanitize=address)
-    target_link_options(power_topology_sanitizers INTERFACE /fsanitize=address)
+    # Debug information is required: without it MSVC warns C5072 for every
+    # source, which the warnings-as-errors option turns into an error. The linker
+    # does not know /fsanitize=address (LNK4044).
+    target_compile_options(power_topology_sanitizers INTERFACE /fsanitize=address /Zi)
+    target_link_options(power_topology_sanitizers INTERFACE /INCREMENTAL:NO /DEBUG)
   else()
     target_compile_options(power_topology_sanitizers INTERFACE -fsanitize=address -fno-omit-frame-pointer)
     target_link_options(power_topology_sanitizers INTERFACE -fsanitize=address -fno-omit-frame-pointer)
