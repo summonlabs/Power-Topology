@@ -438,8 +438,22 @@ Result<std::string> read_file(const std::string& path, std::size_t max_bytes) {
   if (handle == INVALID_HANDLE_VALUE) {
     return Error(ErrorCode::IoError, windows_error_text("CreateFile")).with_subject(path);
   }
+  // The size is taken from the open file, not from the query by path above: a
+  // writer replaces store files atomically, so the handle may name a newer file
+  // than the one that was queried, and reading the queried size from it would
+  // return the beginning of that file as if it were the whole of it.
+  LARGE_INTEGER opened_size{};
+  if (GetFileSizeEx(handle, &opened_size) == 0) {
+    const std::string text = windows_error_text("GetFileSizeEx");
+    CloseHandle(handle);
+    return Error(ErrorCode::IoError, text).with_subject(path);
+  }
+  if (opened_size.QuadPart < 0 || static_cast<std::uint64_t>(opened_size.QuadPart) > max_bytes) {
+    CloseHandle(handle);
+    return Error(ErrorCode::LimitExceeded, "file exceeds the configured bound").with_subject(path);
+  }
   std::string content;
-  content.resize(static_cast<std::size_t>(info.size));
+  content.resize(static_cast<std::size_t>(opened_size.QuadPart));
   std::size_t total = 0;
   while (total < content.size()) {
     const DWORD request = static_cast<DWORD>(std::min<std::size_t>(content.size() - total, 1u << 20));
@@ -461,8 +475,20 @@ Result<std::string> read_file(const std::string& path, std::size_t max_bytes) {
   if (descriptor < 0) {
     return Error(ErrorCode::IoError, "open failed with errno=" + std::to_string(errno)).with_subject(path);
   }
+  // The size is taken from the open file, not from the query by path above: a
+  // writer may have replaced the file between the two.
+  struct stat opened {};
+  if (fstat(descriptor, &opened) != 0) {
+    const int code = errno;
+    close(descriptor);
+    return Error(ErrorCode::IoError, "fstat failed with errno=" + std::to_string(code)).with_subject(path);
+  }
+  if (opened.st_size < 0 || static_cast<std::uint64_t>(opened.st_size) > max_bytes) {
+    close(descriptor);
+    return Error(ErrorCode::LimitExceeded, "file exceeds the configured bound").with_subject(path);
+  }
   std::string content;
-  content.resize(static_cast<std::size_t>(info.size));
+  content.resize(static_cast<std::size_t>(opened.st_size));
   std::size_t total = 0;
   while (total < content.size()) {
     const ssize_t read = ::read(descriptor, content.data() + total, content.size() - total);

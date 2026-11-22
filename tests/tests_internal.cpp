@@ -7,15 +7,18 @@
 // built on, so they are checked against the public answers as well.
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "canonical_internal.hpp"
+#include "file_ops.hpp"
 #include "validate_internal.hpp"
 
 #include "dccp/power_topology/canonical.hpp"
@@ -28,6 +31,7 @@
 
 #include "store_support.hpp"
 #include "test_framework.hpp"
+#include "test_support.hpp"
 
 namespace {
 
@@ -455,6 +459,72 @@ PT_TEST(internal, encode_topology_refuses_a_table_over_the_bound) {
   auto aliases_refused = encode_topology(header, topology.nodes(), topology.edges(), topology.groups(), too_many_aliases,
                                          topology.constraints());
   PT_CHECK_ERROR(aliases_refused, ErrorCode::LimitExceeded);
+}
+
+PT_TEST(internal, a_file_read_during_a_replacement_is_a_whole_file) {
+  ptest::ScratchDir scratch("internal-read-under-replace");
+  const std::string target = scratch.child("content");
+  const std::string staged = scratch.child("content.staged");
+  const std::string small_content(16, 'a');
+  const std::string large_content(64 * 1024, 'b');
+  PT_REQUIRE_OK(internal::write_file(target, small_content, false));
+
+  // A read-only handle reads store files without the writer's lock while a
+  // writer replaces them atomically. Whatever a read returns as a success has to
+  // be one of the files that were published, never the beginning of one cut to
+  // the size of the other. Each round the writer announces a replacement and
+  // the reader keeps reading until the writer reports it finished, so reads
+  // fall before the replacement, after it and across it.
+  constexpr int kRounds = 100;
+  std::atomic<int> announced{0};
+  std::atomic<int> finished{0};
+  std::atomic<int> read_rounds{0};
+  std::size_t replaced = 0;
+  std::thread writer([&] {
+    for (int round = 1; round <= kRounds; ++round) {
+      const std::string& next = (round % 2 == 1) ? large_content : small_content;
+      const bool staged_ok = internal::write_file(staged, next, false).has_value();
+      announced.store(round);
+      if (staged_ok && internal::atomic_replace(target, staged, false).has_value()) {
+        ++replaced;
+      }
+      finished.store(round);
+      while (read_rounds.load() < round) {
+        std::this_thread::yield();
+      }
+    }
+  });
+  std::size_t whole = 0;
+  std::size_t partial = 0;
+  std::size_t first_partial_size = 0;
+  for (int round = 1; round <= kRounds; ++round) {
+    while (announced.load() < round) {
+      std::this_thread::yield();
+    }
+    bool last = false;
+    while (!last) {
+      last = finished.load() >= round;
+      const auto bytes = internal::read_file(target, std::size_t{1} << 20);
+      if (!bytes.has_value()) {
+        continue;  // a refused read is reported to the caller as a failure
+      }
+      if (bytes.value() == small_content || bytes.value() == large_content) {
+        ++whole;
+      } else {
+        if (partial == 0) {
+          first_partial_size = bytes.value().size();
+        }
+        ++partial;
+      }
+    }
+    read_rounds.store(round);
+  }
+  writer.join();
+
+  PT_CHECK_EQ(partial, std::size_t{0});
+  PT_CHECK_EQ(first_partial_size, std::size_t{0});
+  PT_CHECK_GT(whole, std::size_t{0});
+  PT_CHECK_GT(replaced, std::size_t{0});
 }
 
 }  // namespace
