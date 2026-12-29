@@ -53,6 +53,8 @@ struct Provenance {
 
   static Result<Provenance> create(std::string producer, ProvenanceOrigin origin, std::string witness,
                                    std::optional<ExternalRef> source_reference, AuthorityEpoch authority_epoch);
+
+  friend bool operator==(const Provenance&, const Provenance&) noexcept = default;
 };
 
 /// Identity and binding fields of one published generation.
@@ -216,6 +218,11 @@ class Topology {
 
  private:
   friend class TopologyBuilder;
+
+  /// create() for new content; a stored generation is held to the rules of the
+  /// release that wrote it, so a stricter check never makes it unreadable.
+  static Result<Topology> build(TopologyGeneration generation, TopologyGeneration parent_generation,
+                                const Digest& parent_digest, const TopologyDraft& draft, bool stored);
 
   TopologyHeader header_;
   Digest digest_{};

@@ -92,6 +92,9 @@ class FileLock {
   void* handle_ = nullptr;   // HANDLE on Windows, fd + 1 on POSIX
 };
 
+/// Gives way to other programs for about a millisecond.
+void pause_briefly();
+
 /// Non-interactive process self-termination used by the documented fault
 /// injection points. Never routes through the CRT abort path, so no Windows
 /// Error Reporting dialog can appear.

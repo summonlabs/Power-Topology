@@ -10,6 +10,7 @@
 #   target_link_libraries(app PRIVATE dccp::power_topology)
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/power_topologyTargets.cmake")
 

@@ -12,8 +12,11 @@
 // limit rejection, 4 authority/generation/lifecycle rejection, 5 persistence or
 // integrity rejection, 6 epistemic outcome.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
@@ -21,8 +24,20 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "dccp/power_topology/diff.hpp"
 #include "dccp/power_topology/digest.hpp"
@@ -58,7 +73,10 @@ std::string bool_text(bool value) { return value ? std::string("true") : std::st
 std::string number_text(std::uint64_t value) { return std::to_string(value); }
 
 std::string bound_text(std::string_view value, std::size_t max_bytes) {
-  return value.size() <= max_bytes ? std::string(value) : std::string(value.substr(0, max_bytes));
+  if (value.size() <= max_bytes) return std::string(value);
+  // The cut never falls inside a character.
+  while (max_bytes > 0 && (static_cast<unsigned char>(value[max_bytes]) & 0xC0u) == 0x80u) --max_bytes;
+  return std::string(value.substr(0, max_bytes));
 }
 
 /// A CLI failure: an exit code plus the stable report shape.
@@ -98,10 +116,26 @@ int exit_code_for(ErrorCategory category) noexcept {
   return kExitInternal;
 }
 
-CliError from_library(const Error& error) {
-  CliError failure(exit_code_for(error.category()), text_of(error_code_name(error.code())), error.message(), error.subject());
+CliError from_library(const Error& error, int exit_code) {
+  CliError failure(exit_code, text_of(error_code_name(error.code())), error.message(), error.subject());
   for (const std::string& detail : error.details()) failure.details().push_back(detail);
   return failure;
+}
+
+CliError from_library(const Error& error) { return from_library(error, exit_code_for(error.category())); }
+
+/// A failure to read the store. Stored content that cannot be verified is an integrity rejection
+/// whichever code names the damage; only the path and the number the caller gave are his own input.
+CliError from_store(const Error& error) {
+  const int exit_code = exit_code_for(error.category());
+  switch (error.code()) {
+    case ErrorCode::InvalidArgument:
+    case ErrorCode::PathInvalid:
+    case ErrorCode::PathTraversal:
+    case ErrorCode::PathNotRegular:
+    case ErrorCode::PathUnsafeName: return from_library(error, exit_code);
+    default: return from_library(error, exit_code == kExitStructure ? kExitPersistence : exit_code);
+  }
 }
 
 CliError usage_error(std::string_view token, std::string message) {
@@ -112,11 +146,27 @@ CliError cli_failure(int exit_code, ErrorCode code, std::string message, std::st
   return CliError(exit_code, text_of(error_code_name(code)), std::move(message), std::move(subject));
 }
 
+/// Quoted input keeps to its line: a control character is written as its escape.
+std::string one_line(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char raw : text) {
+    const unsigned char byte = static_cast<unsigned char>(raw);
+    if (byte < 0x20u || byte == 0x7Fu) {
+      const std::string escaped = escape_text(std::string_view(&raw, 1));
+      out.append(escaped, 1, escaped.size() - 2);
+    } else {
+      out.push_back(raw);
+    }
+  }
+  return out;
+}
+
 void report(const CliError& failure) {
-  std::cerr << "error: " << failure.code() << ": " << failure.message();
-  if (!failure.subject().empty()) std::cerr << " [subject=" << failure.subject() << "]";
+  std::cerr << "error: " << failure.code() << ": " << one_line(failure.message());
+  if (!failure.subject().empty()) std::cerr << " [subject=" << one_line(failure.subject()) << "]";
   std::cerr << "\n";
-  for (const std::string& detail : failure.details()) std::cerr << "detail: " << detail << "\n";
+  for (const std::string& detail : failure.details()) std::cerr << "detail: " << one_line(detail) << "\n";
   std::cerr << "boundary: " << systems_boundary() << "\n";
 }
 
@@ -136,9 +186,16 @@ std::optional<std::uint64_t> parse_u64_token(std::string_view text) {
   return value;
 }
 
+/// True for the spelling of an option: the option that follows is never the missing value of the one before it.
+bool is_option(std::string_view token) { return token.substr(0, 2) == "--"; }
+
 /// Reads the value of a "--flag value" pair; index points at the flag.
 Outcome read_value(const std::vector<std::string>& params, std::size_t& index, std::string_view flag, std::string& value) {
-  if (index + 1 >= params.size()) return usage_error(flag, text_of(flag) + " requires a value");
+  if (std::find(params.begin(), params.begin() + static_cast<std::ptrdiff_t>(index), flag) !=
+      params.begin() + static_cast<std::ptrdiff_t>(index)) {
+    return usage_error(flag, text_of(flag) + " is given more than once");
+  }
+  if (index + 1 >= params.size() || is_option(params[index + 1])) return usage_error(flag, text_of(flag) + " requires a value");
   ++index;
   value = params[index];
   if (value.empty()) return usage_error(flag, text_of(flag) + " requires a non-empty value");
@@ -169,7 +226,11 @@ Outcome parse_identifier(const std::string& text, std::string_view what, Id& val
 /// Parses an external reference through the documented import grammar, so the
 /// CLI never reimplements the extref spelling.
 Outcome parse_external_ref_argument(const std::string& text, std::string_view flag, ExternalRef& value) {
-  if (text.empty() || text.size() > limits::kMaxExternalIdentityBytes) {
+  // The grammar drops comments, blanks between tokens and line ends. An identity is preserved byte
+  // for byte or refused, so nothing of the argument may fall under them.
+  constexpr std::string_view kBlank = " \t";
+  if (text.empty() || kBlank.find(text.front()) != std::string_view::npos || kBlank.find(text.back()) != std::string_view::npos ||
+      text.find_first_of("\r\n") != std::string::npos || parse_import("facility " + text + " surplus\n", nullptr).has_value()) {
     return usage_error(text, text_of(flag) + " is not a valid external reference");
   }
   const auto draft = parse_import("facility " + text + "\n", nullptr);
@@ -188,7 +249,10 @@ Outcome parse_external_ref_argument(const std::string& text, std::string_view fl
 /// with a current-directory component, so the CLI spells it without one.
 std::string normalize_root(std::string path) {
   while (path.size() > 2 && (path.compare(0, 2, "./") == 0 || path.compare(0, 2, ".\\") == 0)) {
-    path.erase(0, 2);
+    // Every separator goes with the dot: what is left of ".//site" is no absolute path.
+    const std::size_t rest = path.find_first_not_of("/\\", 1);
+    if (rest == std::string::npos) break;
+    path.erase(0, rest);
   }
   return path;
 }
@@ -205,13 +269,43 @@ struct Command {
   std::vector<std::string> params;
 };
 
-Outcome parse_command_line(int argc, char** argv, Command& command) {
-  for (int index = 1; index < argc; ++index) {
-    const std::string token = argv[index] == nullptr ? std::string() : std::string(argv[index]);
+/// The arguments after the program name, in UTF-8 on every platform.
+Outcome read_arguments(int argc, char** argv, std::vector<std::string>& arguments) {
+#if defined(_WIN32)
+  // The narrow arguments of main went through the code page of the host, which loses every other character.
+  static_cast<void>(argc);
+  static_cast<void>(argv);
+  int count = 0;
+  wchar_t** const wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide == nullptr) return cli_failure(kExitInternal, ErrorCode::InternalError, "the command line cannot be read");
+  for (int index = 1; index < count; ++index) {
+    const int units = static_cast<int>(std::char_traits<wchar_t>::length(wide[index]));
+    const int size = units == 0 ? 0 : WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], units, nullptr, 0, nullptr, nullptr);
+    if (units != 0 && size <= 0) {
+      LocalFree(wide);
+      return usage_error("", "argument " + number_text(static_cast<std::uint64_t>(index)) + " is not valid Unicode");
+    }
+    std::string argument(static_cast<std::size_t>(size), '\0');
+    if (size != 0) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], units, argument.data(), size, nullptr, nullptr);
+    arguments.push_back(std::move(argument));
+  }
+  LocalFree(wide);
+#else
+  for (int index = 1; index < argc; ++index) arguments.emplace_back(argv[index] == nullptr ? "" : argv[index]);
+#endif
+  return std::nullopt;
+}
+
+Outcome parse_command_line(const std::vector<std::string>& arguments, Command& command) {
+  bool has_root = false;
+  for (std::size_t index = 0; index < arguments.size(); ++index) {
+    const std::string& token = arguments[index];
     if (token == "--root") {
-      if (index + 1 >= argc || argv[index + 1] == nullptr) return usage_error(token, "--root requires a value");
+      if (has_root) return usage_error(token, "--root is given more than once");
+      if (index + 1 >= arguments.size() || is_option(arguments[index + 1])) return usage_error(token, "--root requires a value");
       ++index;
-      command.globals.root = argv[index];
+      has_root = true;
+      command.globals.root = arguments[index];
       if (command.globals.root.empty() || command.globals.root.size() > limits::kMaxStorePathBytes) {
         return usage_error(token, "store root must be between 1 and the configured path bound");
       }
@@ -238,8 +332,11 @@ Outcome parse_command_line(int argc, char** argv, Command& command) {
 std::string json_escape(std::string_view value) {
   std::string out;
   out.reserve(value.size() + 2);
+  const bool readable = is_valid_utf8(value);
   for (const char raw : value) {
     const unsigned char byte = static_cast<unsigned char>(raw);
+    // A file name of the host may be no UTF-8; a JSON text always is.
+    if (!readable && byte >= 0x80u) { out += "\\ufffd"; continue; }
     if (byte == '"') out += "\\\"";
     else if (byte == '\\') out += "\\\\";
     else if (byte == '\n') out += "\\n";
@@ -299,8 +396,11 @@ class Output {
 // ---------------------------------------------------------------------------
 
 std::string format_extref(const ExternalRef& reference) {
-  const bool quoted = reference.identity.find(':') != std::string::npos || reference.identity.find('@') != std::string::npos ||
-                      reference.identity.find(' ') != std::string::npos;
+  // Whatever the import grammar would not read back as this identity is quoted.
+  const bool quoted = std::any_of(reference.identity.begin(), reference.identity.end(), [](char raw) {
+    const unsigned char byte = static_cast<unsigned char>(raw);
+    return byte <= 0x20u || byte >= 0x7Fu || raw == ':' || raw == '@' || raw == '#' || raw == '"' || raw == '\\';
+  });
   std::string out = text_of(to_token(reference.kind));
   out.push_back(':');
   out += quoted ? escape_text(reference.identity) : reference.identity;
@@ -343,8 +443,17 @@ std::string mutation_identity_from_bytes(std::string_view bytes) {
 // Bounded file access
 // ---------------------------------------------------------------------------
 
+/// The file an argument names. Arguments are UTF-8, which the narrow path of Windows is not.
+std::filesystem::path file_of(const std::string& text) {
+#if defined(_WIN32)
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+#else
+  return std::filesystem::path(text);
+#endif
+}
+
 Outcome read_input_file(const std::string& path, std::size_t max_bytes, std::string& bytes) {
-  std::ifstream input(path, std::ios::binary);
+  std::ifstream input(file_of(path), std::ios::binary);
   if (!input.is_open()) {
     return cli_failure(kExitUsage, ErrorCode::InvalidArgument, "input file cannot be opened", path);
   }
@@ -370,14 +479,42 @@ Outcome read_input_file(const std::string& path, std::size_t max_bytes, std::str
   return std::nullopt;
 }
 
+/// A file that exists keeps its content until the new one is complete: the content
+/// is written beside it and moved over it.
 Outcome write_output_file(const std::string& path, std::string_view content) {
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  std::error_code ignored;
+  std::filesystem::path target(file_of(path));
+  const std::filesystem::file_status status = std::filesystem::status(target, ignored);
+  // A device or a pipe has no content to keep.
+  const bool in_place = std::filesystem::exists(status) && !std::filesystem::is_regular_file(status);
+  if (std::filesystem::is_regular_file(status)) {
+    std::error_code failure;
+    const std::filesystem::path behind_links = std::filesystem::canonical(target, failure);
+    if (!failure) target = behind_links;
+    if (!std::ofstream(target, std::ios::binary | std::ios::in).is_open()) {
+      return cli_failure(kExitPersistence, ErrorCode::IoError, "output file cannot be opened for writing", path);
+    }
+  }
+  std::filesystem::path written = target;
+  for (unsigned number = 0; !in_place && (number == 0 || std::filesystem::exists(written, ignored)); ++number) {
+    written = target;
+    written += ".part" + number_text(number);
+  }
+  std::ofstream output(written, std::ios::binary | std::ios::trunc);
   if (!output.is_open()) {
     return cli_failure(kExitPersistence, ErrorCode::IoError, "output file cannot be opened for writing", path);
   }
   output.write(content.data(), static_cast<std::streamsize>(content.size()));
-  output.flush();
-  if (!output) return cli_failure(kExitPersistence, ErrorCode::IoError, "output file could not be written", path);
+  output.close();
+  std::error_code failure;
+  if (output && !in_place) {
+    if (std::filesystem::exists(status)) std::filesystem::permissions(written, status.permissions(), ignored);
+    std::filesystem::rename(written, target, failure);
+  }
+  if (!output || failure) {
+    if (!in_place) std::filesystem::remove(written, ignored);
+    return cli_failure(kExitPersistence, ErrorCode::IoError, "output file could not be written", path);
+  }
   return std::nullopt;
 }
 
@@ -400,7 +537,7 @@ Outcome open_store(const Globals& globals, StoreMode mode, Store& store) {
   options.root = globals.root;
   options.mode = mode;
   auto opened = Store::open(options);
-  if (!opened.has_value()) return from_library(opened.error());
+  if (!opened.has_value()) return from_store(opened.error());
   store = std::move(*opened);
   return std::nullopt;
 }
@@ -408,7 +545,7 @@ Outcome open_store(const Globals& globals, StoreMode mode, Store& store) {
 Outcome load_topology(const Store& store, const GenerationFlag& generation, Topology& topology) {
   if (!generation.present) {
     auto head = store.head();
-    if (!head.has_value()) return from_library(head.error());
+    if (!head.has_value()) return from_store(head.error());
     topology = std::move(*head);
     return std::nullopt;
   }
@@ -418,7 +555,7 @@ Outcome load_topology(const Store& store, const GenerationFlag& generation, Topo
   const auto number = TopologyGeneration::parse(generation.value);
   if (!number.has_value()) return from_library(number.error());
   auto loaded = store.load(number.value());
-  if (!loaded.has_value()) return from_library(loaded.error());
+  if (!loaded.has_value()) return from_store(loaded.error());
   topology = std::move(*loaded);
   return std::nullopt;
 }
@@ -746,7 +883,8 @@ Outcome verb_node(const Globals& globals, const std::vector<std::string>& params
   const Output output(globals);
   output.line(describe_node(topology, *node));
   output.line("upstream_sources " + number_text(sources.value().size()) + " " + joined_ids(sources.value()));
-  output.line("downstream_count " + number_text(downstream.value().elements.size()));
+  // At the bound of the query the count is that of a prefix, and the answer says so.
+  output.line("downstream_count " + number_text(downstream.value().elements.size()) + (downstream.value().truncated ? " truncated=true" : ""));
   output.line("containment_parent " + parent);
   output.posture();
   output.json(json_object("node", {{"generation", number_text(topology.generation().value())},
@@ -754,7 +892,8 @@ Outcome verb_node(const Globals& globals, const std::vector<std::string>& params
                                    {"display_name", json_text(node->display_name)}, {"description", json_text(describe_node(topology, *node))},
                                    {"references", number_text(node->references.size())}, {"upstream_sources", json_list(id_texts(sources.value()))},
                                    {"upstream_source_count", number_text(sources.value().size())},
-                                   {"downstream_count", number_text(downstream.value().elements.size())}, {"containment_parent", json_text(parent)},
+                                   {"downstream_count", number_text(downstream.value().elements.size())},
+                                   {"downstream_truncated", bool_text(downstream.value().truncated)}, {"containment_parent", json_text(parent)},
                                    {"posture", json_text(posture_statement())}}));
   return std::nullopt;
 }
@@ -1181,7 +1320,7 @@ Outcome verb_history(const Globals& globals, const std::vector<std::string>& par
   Store store;
   if (auto error = open_store(globals, StoreMode::ReadOnly, store)) return error;
   auto entries = store.history();
-  if (!entries.has_value()) return from_library(entries.error());
+  if (!entries.has_value()) return from_store(entries.error());
   const Output output(globals);
   output.line("history count=" + number_text(entries.value().size()));
   for (const HistoryEntry& entry : entries.value()) {
@@ -1210,7 +1349,7 @@ Outcome verb_verify(const Globals& globals, const std::vector<std::string>& para
   Store store;
   if (auto error = open_store(globals, StoreMode::ReadOnly, store)) return error;
   auto result = store.verify(options);
-  if (!result.has_value()) return from_library(result.error());
+  if (!result.has_value()) return from_store(result.error());
   const VerifyReport& verify = result.value();
   const Output output(globals);
   output.line("verify store=" + verify.store_id.str() + " head=" + number_text(verify.head.value()) + " head_digest=" + format_digest(verify.head_digest));
@@ -1256,11 +1395,24 @@ Outcome verb_recover(const Globals& globals, const std::vector<std::string>& par
     else if (token == "--no-deep-verify") options.deep_verify = false;
     else return usage_error(token, "unexpected argument for recover");
   }
+  if (!options.adopt_previous) {
+    // Opening for writing adopts the previous publication by itself, so the head is looked at before.
+    Store reader;
+    if (auto error = open_store(globals, StoreMode::ReadOnly, reader)) return error;
+    if (reader.open_state() == StoreOpenState::Recovered) {
+      return cli_failure(kExitPersistence, ErrorCode::RecoveryUnavailable,
+                         "the committed head could not be verified and adoption of the previous publication is disabled", globals.root);
+    }
+  }
   Store store;
   if (auto error = open_store(globals, StoreMode::ReadWrite, store)) return error;
   auto result = store.recover(options);
-  if (!result.has_value()) return from_library(result.error());
-  const RecoveryReport& recovery = result.value();
+  if (!result.has_value()) return from_store(result.error());
+  RecoveryReport& recovery = result.value();
+  if (recovery.outcome == RecoveryOutcome::NoAction && store.open_state() == StoreOpenState::Recovered) {
+    recovery.outcome = RecoveryOutcome::AdoptedPrevious;
+    recovery.explanation = "the committed head was unusable; the retained previous publication was adopted when the store was opened";
+  }
   const Output output(globals);
   output.line("recover outcome=" + text_of(to_token(recovery.outcome)) + " head_before=" +
               number_text(recovery.head_before.value()) + " head_after=" + number_text(recovery.head_after.value()) + " head_digest_after=" +
@@ -1365,14 +1517,26 @@ constexpr VerbEntry kVerbTable[] = {
     {"verify", &verb_verify},     {"recover", &verb_recover},     {"info", &verb_info},
     {"export", &verb_export},     {"version", &verb_version},     {"verbs", &verb_verbs}, };
 
+/// Success is only claimed for a result that reached the standard output.
+int finish() {
+  std::cout.flush();
+  if (std::cout) return kExitOk;
+  const CliError error = cli_failure(kExitPersistence, ErrorCode::IoError, "the result could not be written to the standard output");
+  report(error);
+  return error.exit_code();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
+    std::vector<std::string> arguments;
     Command command;
-    if (auto error = parse_command_line(argc, argv, command)) {
-      report(*error);
-      return error->exit_code();
+    auto refused = read_arguments(argc, argv, arguments);
+    if (!refused) refused = parse_command_line(arguments, command);
+    if (refused) {
+      report(*refused);
+      return refused->exit_code();
     }
     for (const VerbEntry& entry : kVerbTable) {
       if (entry.name == command.verb) {
@@ -1380,7 +1544,7 @@ int main(int argc, char** argv) {
           report(*error);
           return error->exit_code();
         }
-        return kExitOk;
+        return finish();
       }
     }
     const CliError error = usage_error(command.verb, "unknown verb; run 'ptopctl verbs' for the list of verbs");

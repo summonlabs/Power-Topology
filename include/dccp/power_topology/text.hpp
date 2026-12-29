@@ -29,8 +29,9 @@ bool is_valid_display_text(std::string_view raw, std::size_t max_bytes) noexcept
 /// transformation that could erase evidence.
 bool is_valid_external_identity(std::string_view raw, std::size_t max_bytes) noexcept;
 
-/// Escapes arbitrary bytes into a quoted, ASCII-only rendering for diagnostics
-/// and for the canonical text inspection form. Round-trips exactly through
+/// Escapes arbitrary bytes into a quoted rendering for diagnostics and for the
+/// canonical text inspection form. Quotes, backslashes and ASCII controls are
+/// escaped, bytes above 0x7F are kept as they are. Round-trips exactly through
 /// unescape_text().
 std::string escape_text(std::string_view raw);
 Result<std::string> unescape_text(std::string_view escaped, std::size_t max_bytes);

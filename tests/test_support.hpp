@@ -9,6 +9,7 @@
 #define POWER_TOPOLOGY_TESTS_TEST_SUPPORT_HPP
 
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -71,7 +72,14 @@ class ScratchDir {
   ScratchDir& operator=(const ScratchDir&) = delete;
 
   const std::string& path() const noexcept { return path_; }
-  std::string child(const std::string& name) const { return (std::filesystem::path(path_) / name).string(); }
+  std::string child(const std::string& name) const {
+    try {
+      return (std::filesystem::path(path_) / name).string();
+    } catch (const std::exception&) {
+      // Some cases need a name that is no UTF-8, which the library of GCC refuses to take.
+      return path_ + static_cast<char>(std::filesystem::path::preferred_separator) + name;
+    }
+  }
 
  private:
   std::string path_;

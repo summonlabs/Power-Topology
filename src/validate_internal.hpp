@@ -30,7 +30,7 @@ struct CanonicalTables {
 
   /// Sorted (node identity spelling -> index into nodes).
   std::vector<std::pair<std::string, std::uint32_t>> node_lookup;
-  /// Sorted (alias spelling -> index into nodes) after one-hop resolution.
+  /// Sorted (alias spelling -> index into nodes), chains followed to their node.
   std::vector<std::pair<std::string, std::uint32_t>> alias_lookup;
 };
 
@@ -54,8 +54,10 @@ std::optional<std::uint32_t> lookup_node_only(const CanonicalTables& tables, std
 std::optional<std::uint32_t> lookup_alias_only(const CanonicalTables& tables, std::string_view identity) noexcept;
 
 /// Runs every validation stage in the documented order, appending issues in a
-/// deterministic order.
-void validate_tables(const CanonicalTables& tables, const TopologyDraft& draft, ValidationReport& report);
+/// deterministic order. A stored generation is held to the rules of the release
+/// that wrote it, where a check has become stricter since: it stays readable.
+void validate_tables(const CanonicalTables& tables, const TopologyDraft& draft, ValidationReport& report,
+                     bool stored = false);
 
 /// Structural upstream closure of a node (Feeds reversed, Tie both ways),
 /// including the node itself. Deterministic; used by redundancy validation.

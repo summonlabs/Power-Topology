@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -59,40 +60,50 @@ struct Neighbour {
   PortRole entered_port = PortRole::Input;
 };
 
+/// Elements at the other end of the ties of a node, by edge identity. A tie
+/// conducts in both directions, so neither the elements nor their order may
+/// depend on which endpoint happens to be written first in the generation.
+void append_tie_neighbours(const GraphView& graph, std::uint32_t index, std::vector<Neighbour>& result) {
+  const auto first = static_cast<std::ptrdiff_t>(result.size());
+  for (const EdgeId& edge_id : graph.topology().in_edges(graph.id(index))) {
+    const Edge* edge = graph.edge(edge_id);
+    if (edge == nullptr || edge->kind != EdgeKind::Tie) {
+      continue;
+    }
+    const auto other = graph.index_of(edge->from.node);
+    if (other.has_value() && *other != index) {
+      result.push_back({*other, edge->id, edge->from.port});
+    }
+  }
+  for (const EdgeId& edge_id : graph.topology().out_edges(graph.id(index))) {
+    const Edge* edge = graph.edge(edge_id);
+    if (edge == nullptr || edge->kind != EdgeKind::Tie) {
+      continue;
+    }
+    const auto other = graph.index_of(edge->to.node);
+    if (other.has_value() && *other != index) {
+      result.push_back({*other, edge->id, edge->to.port});
+    }
+  }
+  std::sort(result.begin() + first, result.end(),
+            [](const Neighbour& lhs, const Neighbour& rhs) { return lhs.edge < rhs.edge; });
+}
+
 /// Upstream neighbours of a node: elements that can feed it.
 std::vector<Neighbour> upstream_neighbours(const GraphView& graph, std::uint32_t index, bool follow_ties) {
   std::vector<Neighbour> result;
   for (const EdgeId& edge_id : graph.topology().in_edges(graph.id(index))) {
     const Edge* edge = graph.edge(edge_id);
-    if (edge == nullptr) {
+    if (edge == nullptr || edge->kind != EdgeKind::Feeds) {
       continue;
     }
-    if (edge->kind == EdgeKind::Feeds) {
-      const auto from = graph.index_of(edge->from.node);
-      if (from.has_value()) {
-        result.push_back({*from, edge->id, edge->from.port});
-      }
-    } else if (edge->kind == EdgeKind::Tie && follow_ties) {
-      const auto other = graph.index_of(edge->from.node);
-      if (other.has_value() && *other != index) {
-        result.push_back({*other, edge->id, edge->from.port});
-      }
+    const auto from = graph.index_of(edge->from.node);
+    if (from.has_value()) {
+      result.push_back({*from, edge->id, edge->from.port});
     }
   }
   if (follow_ties) {
-    // A tie conducts in both directions, so an upstream traversal must follow it
-    // from whichever endpoint it started at, exactly as the downstream
-    // traversal does.
-    for (const EdgeId& edge_id : graph.topology().out_edges(graph.id(index))) {
-      const Edge* edge = graph.edge(edge_id);
-      if (edge == nullptr || edge->kind != EdgeKind::Tie) {
-        continue;
-      }
-      const auto other = graph.index_of(edge->to.node);
-      if (other.has_value() && *other != index) {
-        result.push_back({*other, edge->id, edge->to.port});
-      }
-    }
+    append_tie_neighbours(graph, index, result);
   }
   return result;
 }
@@ -102,43 +113,32 @@ std::vector<Neighbour> downstream_neighbours(const GraphView& graph, std::uint32
   std::vector<Neighbour> result;
   for (const EdgeId& edge_id : graph.topology().out_edges(graph.id(index))) {
     const Edge* edge = graph.edge(edge_id);
-    if (edge == nullptr) {
+    if (edge == nullptr || edge->kind != EdgeKind::Feeds) {
       continue;
     }
-    if (edge->kind == EdgeKind::Feeds) {
-      const auto to = graph.index_of(edge->to.node);
-      if (to.has_value()) {
-        result.push_back({*to, edge->id, edge->to.port});
-      }
+    const auto to = graph.index_of(edge->to.node);
+    if (to.has_value()) {
+      result.push_back({*to, edge->id, edge->to.port});
     }
   }
   if (follow_ties) {
-    // A tie conducts in both directions, so the traversal must follow it from
-    // whichever endpoint it started at. Following it only from the recorded
-    // target would make "downstream" depend on which endpoint happens to be
-    // written first in the generation.
-    for (const EdgeId& edge_id : graph.topology().in_edges(graph.id(index))) {
-      const Edge* edge = graph.edge(edge_id);
-      if (edge == nullptr || edge->kind != EdgeKind::Tie) {
-        continue;
-      }
-      const auto other = graph.index_of(edge->from.node);
-      if (other.has_value() && *other != index) {
-        result.push_back({*other, edge->id, edge->from.port});
-      }
-    }
-    for (const EdgeId& edge_id : graph.topology().out_edges(graph.id(index))) {
-      const Edge* edge = graph.edge(edge_id);
-      if (edge == nullptr || edge->kind != EdgeKind::Tie) {
-        continue;
-      }
-      const auto other = graph.index_of(edge->to.node);
-      if (other.has_value() && *other != index) {
-        result.push_back({*other, edge->id, edge->to.port});
-      }
-    }
+    append_tie_neighbours(graph, index, result);
   }
   return result;
+}
+
+std::size_t depth_bound(const QueryOptions& options) noexcept {
+  return std::min<std::size_t>(options.max_depth, limits::kMaxQueryDepth);
+}
+
+std::size_t result_bound(const QueryOptions& options) noexcept {
+  return std::min<std::size_t>(options.max_results, limits::kMaxQueryResultCount);
+}
+
+/// An answer that a bound cut short proves nothing about what it left out, so
+/// only a complete empty answer is a structural impossibility.
+ClaimClass claim_of(bool empty, bool truncated) noexcept {
+  return empty && !truncated ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
 }
 
 struct TraversalResult {
@@ -148,7 +148,8 @@ struct TraversalResult {
 
 TraversalResult traverse(const GraphView& graph, std::uint32_t origin, const QueryOptions& options, bool upstream) {
   TraversalResult result;
-  const std::size_t limit = std::min<std::size_t>(options.max_results, limits::kMaxQueryResultCount);
+  const std::size_t limit = result_bound(options);
+  const std::size_t deepest = depth_bound(options);
   std::vector<std::uint32_t> depth(graph.size(), kNoIndex);
   std::deque<std::uint32_t> queue;
   depth[origin] = 0;
@@ -163,8 +164,13 @@ TraversalResult traverse(const GraphView& graph, std::uint32_t origin, const Que
     const std::vector<Neighbour> neighbours =
         upstream ? upstream_neighbours(graph, current, options.follow_ties)
                  : downstream_neighbours(graph, current, options.follow_ties);
-    if (depth[current] >= options.max_depth) {
-      result.truncated = result.truncated || !neighbours.empty();
+    if (depth[current] >= deepest) {
+      // Every element within the bound is known by now: only one that is not
+      // among them is left out.
+      result.truncated = result.truncated ||
+                         std::any_of(neighbours.begin(), neighbours.end(), [&depth](const Neighbour& neighbour) {
+                           return depth[neighbour.node] == kNoIndex;
+                         });
       continue;
     }
     for (const Neighbour& neighbour : neighbours) {
@@ -234,22 +240,96 @@ std::vector<std::uint32_t> reachable_sources(const GraphView& graph, std::uint32
   return result;
 }
 
+/// The origin and everything that can feed it, by node index.
+std::vector<bool> upstream_elements(const GraphView& graph, std::uint32_t origin, const QueryOptions& options) {
+  std::vector<bool> seen(graph.size(), false);
+  seen[origin] = true;
+  std::vector<std::uint32_t> queue{origin};
+  for (std::size_t cursor = 0; cursor < queue.size(); ++cursor) {
+    for (const Neighbour& neighbour : upstream_neighbours(graph, queue[cursor], options.follow_ties)) {
+      if (!seen[neighbour.node]) {
+        seen[neighbour.node] = true;
+        queue.push_back(neighbour.node);
+      }
+    }
+  }
+  return seen;
+}
+
+/// True for a transfer link, a transfer switch and a PDU that is fed on both of
+/// its inputs: elements whose inputs are mutually exclusive.
+bool has_exclusive_inputs(const Topology& topology, const Node* node) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->kind() == NodeKind::TransferLink) {
+    return true;
+  }
+  if (const auto* gear = node->as_switchgear(); gear != nullptr) {
+    return gear->kind == SwitchgearKind::AutomaticTransferSwitch || gear->kind == SwitchgearKind::StaticTransferSwitch;
+  }
+  if (node->kind() != NodeKind::Pdu) {
+    return false;
+  }
+  bool input_a = false;
+  bool input_b = false;
+  for (const EdgeId& edge_id : topology.in_edges(node->id)) {
+    const Edge* edge = topology.find_edge(edge_id);
+    if (edge != nullptr && edge->kind == EdgeKind::Feeds) {
+      input_a = input_a || edge->to.port == PortRole::InputA;
+      input_b = input_b || edge->to.port == PortRole::InputB;
+    }
+  }
+  return input_a && input_b;
+}
+
 struct PathSearch {
   const GraphView& graph;
-  const QueryOptions& options;
   std::uint32_t target = kNoIndex;
+  std::size_t max_paths = 0;
+  std::size_t max_edges = 0;
+  /// Neighbours in both directions of every element the origin can feed.
+  std::vector<std::vector<Neighbour>> onward;
+  std::vector<std::vector<std::uint32_t>> feeders;
   std::vector<PowerPath> paths;
   bool truncated = false;
   std::vector<std::uint32_t> stack;
   std::vector<EdgeId> edge_stack;
   std::vector<bool> on_stack;
+  /// Edges from an element to the target that avoid the stack.
+  std::vector<std::uint32_t> distance;
 };
 
-void search_paths(PathSearch& search, std::uint32_t current) {
-  if (search.paths.size() >= std::min<std::size_t>(search.options.max_results, limits::kMaxPathCount)) {
-    search.truncated = true;
-    return;
+/// Neighbours of an element from which the target can still be reached without
+/// touching the stack, with the number of edges that takes at least. The search
+/// enters no other element, so every step of it leads to a path and the work is
+/// bounded by the paths that are reported.
+std::vector<std::pair<Neighbour, std::size_t>> open_neighbours(PathSearch& search, std::uint32_t current) {
+  std::vector<std::uint32_t> visited;
+  search.distance[search.target] = 0;
+  visited.push_back(search.target);
+  for (std::size_t cursor = 0; cursor < visited.size(); ++cursor) {
+    const std::uint32_t reached = visited[cursor];
+    for (const std::uint32_t feeder : search.feeders[reached]) {
+      if (!search.on_stack[feeder] && search.distance[feeder] == kNoIndex) {
+        search.distance[feeder] = search.distance[reached] + 1;
+        visited.push_back(feeder);
+      }
+    }
   }
+  std::vector<std::pair<Neighbour, std::size_t>> result;
+  for (const Neighbour& neighbour : search.onward[current]) {
+    if (search.distance[neighbour.node] != kNoIndex) {
+      result.emplace_back(neighbour, static_cast<std::size_t>(search.distance[neighbour.node]));
+    }
+  }
+  for (const std::uint32_t index : visited) {
+    search.distance[index] = kNoIndex;
+  }
+  return result;
+}
+
+void search_paths(PathSearch& search, std::uint32_t current) {
   if (current == search.target) {
     PowerPath path;
     path.nodes.reserve(search.stack.size());
@@ -265,36 +345,22 @@ void search_paths(PathSearch& search, std::uint32_t current) {
       if (edge->kind == EdgeKind::Tie) {
         path.uses_tie = true;
       }
-      const Node* from = search.graph.topology().find_node(edge->from.node);
-      const Node* to = search.graph.topology().find_node(edge->to.node);
-      const auto is_transfer = [](const Node* node) {
-        if (node == nullptr) {
-          return false;
-        }
-        if (node->kind() == NodeKind::TransferLink) {
-          return true;
-        }
-        if (const auto* gear = node->as_switchgear(); gear != nullptr) {
-          return gear->kind == SwitchgearKind::AutomaticTransferSwitch ||
-                 gear->kind == SwitchgearKind::StaticTransferSwitch;
-        }
-        return false;
-      };
-      if (is_transfer(from) || is_transfer(to)) {
+      const Topology& topology = search.graph.topology();
+      if (has_exclusive_inputs(topology, topology.find_node(edge->from.node)) ||
+          has_exclusive_inputs(topology, topology.find_node(edge->to.node))) {
         path.crosses_transfer = true;
       }
     }
     search.paths.push_back(std::move(path));
     return;
   }
-  const std::vector<Neighbour> neighbours =
-      downstream_neighbours(search.graph, current, search.options.follow_ties);
-  if (search.stack.size() >= search.options.max_depth) {
-    search.truncated = search.truncated || !neighbours.empty();
-    return;
-  }
-  for (const Neighbour& neighbour : neighbours) {
-    if (search.on_stack[neighbour.node]) {
+  for (const auto& [neighbour, remaining] : open_neighbours(search, current)) {
+    if (search.paths.size() >= search.max_paths) {
+      search.truncated = true;
+      return;
+    }
+    if (search.edge_stack.size() + 1 + remaining > search.max_edges) {
+      search.truncated = true;
       continue;
     }
     search.on_stack[neighbour.node] = true;
@@ -304,10 +370,6 @@ void search_paths(PathSearch& search, std::uint32_t current) {
     search.edge_stack.pop_back();
     search.stack.pop_back();
     search.on_stack[neighbour.node] = false;
-    if (search.paths.size() >= std::min<std::size_t>(search.options.max_results, limits::kMaxPathCount)) {
-      search.truncated = true;
-      return;
-    }
   }
 }
 
@@ -328,7 +390,7 @@ std::vector<Endpoint> path_endpoints(const GraphView& graph, const PowerPath& pa
 }
 
 bool contains_endpoint(const std::vector<Endpoint>& endpoints, const Endpoint& endpoint) {
-  return std::find(endpoints.begin(), endpoints.end(), endpoint) != endpoints.end();
+  return std::binary_search(endpoints.begin(), endpoints.end(), endpoint);
 }
 
 }  // namespace
@@ -409,7 +471,7 @@ Result<UpstreamResult> upstream_of(const Topology& topology, const NodeId& ident
     result.origin = node->id;
     result.elements = std::move(reached.elements);
     result.truncated = reached.truncated;
-    result.claim = result.elements.empty() ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
+    result.claim = claim_of(result.elements.empty(), result.truncated);
     return result;
   }
 }
@@ -426,7 +488,7 @@ Result<DownstreamResult> downstream_of(const Topology& topology, const NodeId& i
   result.origin = node->id;
   result.elements = std::move(reached.elements);
   result.truncated = reached.truncated;
-  result.claim = result.elements.empty() ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
+  result.claim = claim_of(result.elements.empty(), result.truncated);
   return result;
 }
 
@@ -458,19 +520,47 @@ Result<PathQueryResult> possible_paths(const Topology& topology, const NodeId& f
         .with_subject(to.str());
   }
 
-  PathSearch search{graph, options};
+  PathSearch search{graph, kNoIndex, 0, 0, {}, {}, {}, false, {}, {}, {}, {}};
   search.target = *graph.index_of(to_node->id);
+  search.max_paths = std::min<std::size_t>(options.max_results, limits::kMaxPathCount);
+  search.max_edges = std::min<std::size_t>(options.max_depth, limits::kMaxPathLength);
+  search.onward.resize(graph.size());
+  search.feeders.resize(graph.size());
   search.on_stack.assign(graph.size(), false);
+  search.distance.assign(graph.size(), kNoIndex);
   const std::uint32_t origin = *graph.index_of(from_node->id);
-  search.on_stack[origin] = true;
-  search.stack.push_back(origin);
-  search_paths(search, origin);
+  std::vector<bool> fed(graph.size(), false);
+  fed[origin] = true;
+  std::vector<std::uint32_t> queue{origin};
+  for (std::size_t cursor = 0; cursor < queue.size(); ++cursor) {
+    const std::uint32_t current = queue[cursor];
+    search.onward[current] = downstream_neighbours(graph, current, options.follow_ties);
+    for (const Neighbour& neighbour : search.onward[current]) {
+      search.feeders[neighbour.node].push_back(current);
+      if (!fed[neighbour.node]) {
+        fed[neighbour.node] = true;
+        queue.push_back(neighbour.node);
+      }
+    }
+  }
+  const bool path_exists = fed[search.target];
+  if (search.max_paths == 0) {
+    search.truncated = path_exists;
+  } else if (path_exists) {
+    search.on_stack[origin] = true;
+    search.stack.push_back(origin);
+    search_paths(search, origin);
+  }
 
   PathQueryResult result;
   result.from = from_node->id;
   result.to = to_node->id;
   result.paths = std::move(search.paths);
   result.truncated = search.truncated;
+  const std::size_t origin_source_count = reachable_sources(graph, origin, options).size();
+  for (PowerPath& path : result.paths) {
+    path.origin_source_count = origin_source_count;
+  }
 
   std::vector<std::vector<Endpoint>> path_endpoint_sets;
   path_endpoint_sets.reserve(result.paths.size());
@@ -478,33 +568,56 @@ Result<PathQueryResult> possible_paths(const Topology& topology, const NodeId& f
     path_endpoint_sets.push_back(path_endpoints(graph, path));
   }
 
+  // Explicit exclusivity constraints: two paths exclude one another when the
+  // members they touch together are more than may be energized at once.
+  std::vector<Endpoint> all_endpoints;
+  for (const std::vector<Endpoint>& endpoints : path_endpoint_sets) {
+    all_endpoints.insert(all_endpoints.end(), endpoints.begin(), endpoints.end());
+  }
+  std::sort(all_endpoints.begin(), all_endpoints.end());
+  all_endpoints.erase(std::unique(all_endpoints.begin(), all_endpoints.end()), all_endpoints.end());
+  for (const ExclusivityConstraint& constraint : topology.constraints()) {
+    std::vector<Endpoint> members;
+    for (const Endpoint& member : constraint.members) {
+      if (contains_endpoint(all_endpoints, member)) {
+        members.push_back(member);
+      }
+    }
+    if (members.size() <= constraint.max_energized) {
+      continue;
+    }
+    std::vector<std::vector<bool>> touched(path_endpoint_sets.size(), std::vector<bool>(members.size(), false));
+    std::vector<std::size_t> touching;
+    for (std::size_t path = 0; path < path_endpoint_sets.size(); ++path) {
+      for (std::size_t member = 0; member < members.size(); ++member) {
+        touched[path][member] = contains_endpoint(path_endpoint_sets[path], members[member]);
+      }
+      if (std::find(touched[path].begin(), touched[path].end(), true) != touched[path].end()) {
+        touching.push_back(path);
+      }
+    }
+    for (std::size_t first = 0; first < touching.size(); ++first) {
+      for (std::size_t second = first + 1; second < touching.size(); ++second) {
+        std::size_t together = 0;
+        for (std::size_t member = 0; member < members.size(); ++member) {
+          together += touched[touching[first]][member] || touched[touching[second]][member] ? 1u : 0u;
+        }
+        if (together > constraint.max_energized) {
+          PathPairExclusivity pair;
+          pair.first = touching[first];
+          pair.second = touching[second];
+          pair.reason = ExclusivityReason::SharedExplicitConstraint;
+          pair.witness = constraint.id.str();
+          result.exclusive_pairs.push_back(std::move(pair));
+        }
+      }
+    }
+  }
+
   for (std::size_t first = 0; first < path_endpoint_sets.size(); ++first) {
     for (std::size_t second = first + 1; second < path_endpoint_sets.size(); ++second) {
       const std::vector<Endpoint>& first_set = path_endpoint_sets[first];
       const std::vector<Endpoint>& second_set = path_endpoint_sets[second];
-
-      // Explicit exclusivity constraints.
-      for (const ExclusivityConstraint& constraint : topology.constraints()) {
-        if (constraint.max_energized != 1) {
-          continue;
-        }
-        for (const Endpoint& member : constraint.members) {
-          if (!contains_endpoint(first_set, member)) {
-            continue;
-          }
-          for (const Endpoint& other : constraint.members) {
-            if (other == member || !contains_endpoint(second_set, other)) {
-              continue;
-            }
-            PathPairExclusivity pair;
-            pair.first = first;
-            pair.second = second;
-            pair.reason = ExclusivityReason::SharedExplicitConstraint;
-            pair.witness = constraint.id.str();
-            result.exclusive_pairs.push_back(pair);
-          }
-        }
-      }
 
       // Two distinct inputs of the same transfer element.
       for (const Endpoint& endpoint : first_set) {
@@ -556,7 +669,7 @@ Result<PathQueryResult> possible_paths(const Topology& topology, const NodeId& f
   for (const std::uint32_t source : reachable_sources(graph, *graph.index_of(to_node->id), options)) {
     result.reachable_sources.push_back(graph.id(source));
   }
-  result.claim = result.paths.empty() ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
+  result.claim = path_exists ? ClaimClass::StructurallyPossible : ClaimClass::StructurallyImpossible;
   return result;
 }
 
@@ -569,7 +682,6 @@ Result<CommonDependencyResult> common_dependencies(const Topology& topology, con
     return Error(ErrorCode::LimitExceeded, "too many subjects for a common dependency query");
   }
   const GraphView graph(topology);
-  std::vector<std::unordered_set<std::string_view>> closures;
   CommonDependencyResult result;
   for (const NodeId& subject : subjects) {
     const Node* node = topology.find_node(subject);
@@ -582,63 +694,52 @@ Result<CommonDependencyResult> common_dependencies(const Topology& topology, con
   std::sort(result.subjects.begin(), result.subjects.end());
   result.subjects.erase(std::unique(result.subjects.begin(), result.subjects.end()), result.subjects.end());
 
-  bool first = true;
-  std::unordered_set<std::string_view> intersection;
+  // How many subjects depend on an element at all, and how many within the depth
+  // bound: the claim is about the generation, the list about the bound.
+  const std::size_t deepest = depth_bound(options);
+  std::vector<std::size_t> dependents(graph.size(), 0);
+  std::vector<std::size_t> dependents_within(graph.size(), 0);
+  std::vector<bool> is_subject(graph.size(), false);
   for (const NodeId& subject : result.subjects) {
-    std::unordered_set<std::string_view> closure;
     const std::uint32_t origin = *graph.index_of(subject);
-    closure.insert(graph.id(origin).value());
+    is_subject[origin] = true;
     std::vector<bool> seen(graph.size(), false);
     seen[origin] = true;
-    std::deque<std::pair<std::uint32_t, std::size_t>> queue;
+    std::vector<std::pair<std::uint32_t, std::size_t>> queue;
     queue.emplace_back(origin, 0);
-    while (!queue.empty()) {
-      const auto [current, depth] = queue.front();
-      queue.pop_front();
-      if (depth >= options.max_depth) {
-        result.truncated = true;
-        continue;
+    for (std::size_t cursor = 0; cursor < queue.size(); ++cursor) {
+      const auto [current, depth] = queue[cursor];
+      ++dependents[current];
+      if (depth <= deepest) {
+        ++dependents_within[current];
       }
       for (const Neighbour& neighbour : upstream_neighbours(graph, current, options.follow_ties)) {
-        if (seen[neighbour.node]) {
-          continue;
-        }
-        seen[neighbour.node] = true;
-        closure.insert(graph.id(neighbour.node).value());
-        queue.emplace_back(neighbour.node, depth + 1);
-      }
-    }
-    if (first) {
-      intersection = std::move(closure);
-      first = false;
-    } else {
-      for (auto iterator = intersection.begin(); iterator != intersection.end();) {
-        if (closure.count(*iterator) == 0) {
-          iterator = intersection.erase(iterator);
-        } else {
-          ++iterator;
+        if (!seen[neighbour.node]) {
+          seen[neighbour.node] = true;
+          queue.emplace_back(neighbour.node, depth + 1);
         }
       }
     }
   }
 
-  for (const NodeId& subject : result.subjects) {
-    intersection.erase(subject.value());
+  bool shared = false;
+  for (std::uint32_t index = 0; index < graph.size(); ++index) {
+    if (is_subject[index] || dependents[index] != result.subjects.size()) {
+      continue;
+    }
+    shared = true;
+    if (dependents_within[index] == result.subjects.size()) {
+      result.dependencies.push_back(graph.id(index));
+    } else {
+      result.truncated = true;
+    }
   }
-  std::vector<NodeId> dependencies;
-  dependencies.reserve(intersection.size());
-  for (const std::string_view spelling : intersection) {
-    PWR_TRY(identity, NodeId::parse(spelling));
-    dependencies.push_back(std::move(identity));
-  }
-  std::sort(dependencies.begin(), dependencies.end());
-  if (dependencies.size() > std::min<std::size_t>(options.max_results, limits::kMaxQueryResultCount)) {
-    dependencies.resize(std::min<std::size_t>(options.max_results, limits::kMaxQueryResultCount));
+  std::sort(result.dependencies.begin(), result.dependencies.end());
+  if (result.dependencies.size() > result_bound(options)) {
+    result.dependencies.resize(result_bound(options));
     result.truncated = true;
   }
-  result.dependencies = std::move(dependencies);
-  result.claim =
-      result.dependencies.empty() ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
+  result.claim = shared ? ClaimClass::StructurallyPossible : ClaimClass::StructurallyImpossible;
   return result;
 }
 
@@ -664,36 +765,55 @@ Result<SinglePointResult> single_points_of_structural_dependency(const Topology&
   std::sort(result.subjects.begin(), result.subjects.end());
   result.subjects.erase(std::unique(result.subjects.begin(), result.subjects.end()), result.subjects.end());
 
+  const std::size_t deepest = depth_bound(options);
   std::vector<std::vector<std::uint32_t>> subject_sources;
+  std::vector<std::vector<std::uint32_t>> feeders(graph.size());
+  std::vector<bool> known(graph.size(), false);
   std::vector<std::uint32_t> candidate_set;
+  std::vector<std::uint32_t> beyond;
   std::unordered_set<std::uint32_t> candidates;
   for (const NodeId& subject : result.subjects) {
     const std::uint32_t origin = *graph.index_of(subject);
-    subject_sources.push_back(reachable_sources(graph, origin, options));
-    for (const std::uint32_t source : subject_sources.back()) {
-      if (candidates.insert(source).second) {
-        candidate_set.push_back(source);
-      }
-    }
-    // Every upstream element of every subject is a candidate.
+    std::vector<std::size_t> depth(graph.size(), 0);
     std::vector<bool> seen(graph.size(), false);
     seen[origin] = true;
-    std::deque<std::uint32_t> queue;
-    queue.push_back(origin);
-    while (!queue.empty()) {
-      const std::uint32_t current = queue.front();
-      queue.pop_front();
-      if (current != origin && candidates.insert(current).second) {
-        candidate_set.push_back(current);
+    std::vector<std::uint32_t> queue{origin};
+    for (std::size_t cursor = 0; cursor < queue.size(); ++cursor) {
+      const std::uint32_t current = queue[cursor];
+      if (!known[current]) {
+        known[current] = true;
+        for (const Neighbour& neighbour : upstream_neighbours(graph, current, options.follow_ties)) {
+          feeders[current].push_back(neighbour.node);
+        }
       }
-      for (const Neighbour& neighbour : upstream_neighbours(graph, current, options.follow_ties)) {
-        if (!seen[neighbour.node]) {
-          seen[neighbour.node] = true;
-          queue.push_back(neighbour.node);
+      for (const std::uint32_t feeder : feeders[current]) {
+        if (!seen[feeder]) {
+          seen[feeder] = true;
+          depth[feeder] = depth[current] + 1;
+          queue.push_back(feeder);
         }
       }
     }
+    // Every upstream element of every subject within the depth bound is a
+    // candidate, the sources first. A subject is not its own dependency.
+    subject_sources.push_back(reachable_sources(graph, origin, options));
+    std::vector<std::uint32_t> upstream = subject_sources.back();
+    upstream.insert(upstream.end(), queue.begin(), queue.end());
+    for (const std::uint32_t element : upstream) {
+      if (element == origin) {
+        continue;
+      }
+      if (depth[element] > deepest) {
+        beyond.push_back(element);
+      } else if (candidates.insert(element).second) {
+        candidate_set.push_back(element);
+      }
+    }
   }
+  // Too deep for one subject is no truncation when it is a candidate of another.
+  result.truncated = std::any_of(beyond.begin(), beyond.end(), [&candidates](std::uint32_t element) {
+    return candidates.count(element) == 0;
+  });
   if (candidate_set.size() > std::min<std::size_t>(options.max_candidates, limits::kMaxQueryResultCount)) {
     result.truncated = true;
     candidate_set.resize(std::min<std::size_t>(options.max_candidates, limits::kMaxQueryResultCount));
@@ -710,6 +830,13 @@ Result<SinglePointResult> single_points_of_structural_dependency(const Topology&
     source_spellings.insert(source.value());
   }
 
+  std::vector<bool> is_source(graph.size(), false);
+  for (const std::vector<std::uint32_t>& sources : subject_sources) {
+    for (const std::uint32_t source : sources) {
+      is_source[source] = true;
+    }
+  }
+
   for (const std::uint32_t candidate : candidate_set) {
     DependencyPoint point;
     point.node = graph.id(candidate);
@@ -718,36 +845,24 @@ Result<SinglePointResult> single_points_of_structural_dependency(const Topology&
       if (subject_sources[index].empty()) {
         continue;  // already unserved before the removal; this removal is not the cause
       }
+      // The subject survives when a source still reaches it in the graph with the
+      // candidate removed.
       bool survives = false;
-      for (const std::uint32_t source : subject_sources[index]) {
-        if (source == candidate) {
-          continue;
-        }
-        // Reachability in the graph with the candidate removed.
-        std::vector<bool> seen(graph.size(), false);
-        std::deque<std::uint32_t> queue;
-        queue.push_back(source);
-        seen[source] = true;
-        bool reached = false;
-        const std::uint32_t subject_index = *graph.index_of(result.subjects[index]);
-        while (!queue.empty() && !reached) {
-          const std::uint32_t current = queue.front();
-          queue.pop_front();
-          if (current == subject_index) {
-            reached = true;
-            break;
+      const std::uint32_t subject_index = *graph.index_of(result.subjects[index]);
+      std::vector<bool> seen(graph.size(), false);
+      std::vector<std::uint32_t> queue;
+      seen[candidate] = true;
+      if (!seen[subject_index]) {
+        seen[subject_index] = true;
+        queue.push_back(subject_index);
+      }
+      for (std::size_t cursor = 0; cursor < queue.size() && !survives; ++cursor) {
+        survives = is_source[queue[cursor]];
+        for (const std::uint32_t feeder : feeders[queue[cursor]]) {
+          if (!seen[feeder]) {
+            seen[feeder] = true;
+            queue.push_back(feeder);
           }
-          for (const Neighbour& neighbour : downstream_neighbours(graph, current, options.follow_ties)) {
-            if (neighbour.node == candidate || seen[neighbour.node]) {
-              continue;
-            }
-            seen[neighbour.node] = true;
-            queue.push_back(neighbour.node);
-          }
-        }
-        if (reached) {
-          survives = true;
-          break;
         }
       }
       if (!survives) {
@@ -762,7 +877,11 @@ Result<SinglePointResult> single_points_of_structural_dependency(const Topology&
 
   std::sort(result.points.begin(), result.points.end(),
             [](const DependencyPoint& lhs, const DependencyPoint& rhs) { return lhs.node < rhs.node; });
-  result.claim = result.points.empty() ? ClaimClass::StructurallyImpossible : ClaimClass::StructurallyPossible;
+  if (result.points.size() > result_bound(options)) {
+    result.points.resize(result_bound(options));
+    result.truncated = true;
+  }
+  result.claim = claim_of(result.points.empty(), result.truncated);
   return result;
 }
 
@@ -798,9 +917,7 @@ Result<BlastRadiusResult> blast_radius(const Topology& topology, const NodeId& i
   result.origin = node->id;
   TraversalResult reached = traverse(graph, origin, options, false);
   result.truncated = reached.truncated;
-  std::unordered_set<std::string_view> downstream;
   for (const ReachedElement& element : reached.elements) {
-    downstream.insert(element.node.value());
     const Node* element_node = topology.find_node(element.node);
     if (element_node != nullptr && element_node->kind() == NodeKind::LoadAttachmentPoint) {
       result.affected_attachment_points.push_back(element.node);
@@ -842,9 +959,7 @@ Result<BlastRadiusResult> blast_radius(const Topology& topology, const NodeId& i
       ContainmentPeer sibling;
       sibling.node = edge->to.node;
       sibling.sibling = true;
-      if (downstream.count(sibling.node.value()) == 0) {
-        result.containment_peers.push_back(sibling);
-      }
+      result.containment_peers.push_back(sibling);
     }
   }
   std::sort(result.containment_peers.begin(), result.containment_peers.end(),
@@ -863,9 +978,12 @@ Result<BlastRadiusResult> blast_radius(const Topology& topology, const NodeId& i
                                                       lhs.sibling == rhs.sibling;
                                              }),
                                  result.containment_peers.end());
+  if (result.containment_peers.size() > result_bound(options)) {
+    result.containment_peers.resize(result_bound(options));
+    result.truncated = true;
+  }
   std::sort(result.affected_attachment_points.begin(), result.affected_attachment_points.end());
-  result.claim = result.electrically_downstream.empty() ? ClaimClass::StructurallyImpossible
-                                                        : ClaimClass::StructurallyPossible;
+  result.claim = claim_of(result.electrically_downstream.empty(), reached.truncated);
   return result;
 }
 
@@ -925,6 +1043,18 @@ Result<AttachmentReport> validate_attachment(const Topology& topology, const Nod
         shared.push_back(source);
       }
     }
+    if (shared.empty()) {
+      // Elements without any source are shared dependencies as well. An element
+      // with a source would have brought that source into both lists above.
+      const std::vector<bool> left = upstream_elements(graph, *graph.index_of(report.circuits[0].circuit), options);
+      const std::vector<bool> right = upstream_elements(graph, *graph.index_of(report.circuits[1].circuit), options);
+      for (std::uint32_t index = 0; index < graph.size(); ++index) {
+        if (left[index] && right[index]) {
+          shared.push_back(graph.id(index));
+        }
+      }
+      std::sort(shared.begin(), shared.end());
+    }
     report.shared_dependencies = shared;
     if (!shared.empty()) {
       report.verdict = AttachmentVerdict::NonIndependentSources;
@@ -937,6 +1067,7 @@ Result<AttachmentReport> validate_attachment(const Topology& topology, const Nod
 
 std::string describe_node(const Topology& topology, const Node& node) {
   std::ostringstream out;
+  out.imbue(std::locale::classic());
   out << node.id.str() << " kind=" << to_token(node.kind());
   switch (node.kind()) {
     case NodeKind::UtilityFeed: {
@@ -1024,6 +1155,7 @@ std::string describe_node(const Topology& topology, const Node& node) {
 
 std::string describe_edge(const Topology& topology, const Edge& edge) {
   std::ostringstream out;
+  out.imbue(std::locale::classic());
   out << edge.id.str() << " " << to_token(edge.kind) << " " << edge.from.node.str() << "." << to_token(edge.from.port)
       << " -> " << edge.to.node.str() << "." << to_token(edge.to.port);
   const Node* from = topology.find_node(edge.from.node);

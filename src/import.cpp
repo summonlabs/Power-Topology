@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <locale>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -19,6 +20,11 @@
 
 namespace dccp::power_topology {
 namespace {
+
+/// Bounds of one line's tokens. No command takes more than a redundancy group
+/// with its full number of members, and no value needs more bytes.
+constexpr std::size_t kMaxLineTokens = limits::kMaxGroupMemberCount + 16;
+constexpr std::size_t kMaxTokenBytes = 8192;
 
 struct Token {
   std::string text;
@@ -59,7 +65,12 @@ Result<std::vector<Token>> tokenize(std::string_view line, std::size_t line_numb
       ++index;
       continue;
     }
+    if (tokens.size() == kMaxLineTokens) {
+      return Error(ErrorCode::LimitExceeded, "import line has more tokens than any command takes")
+          .with_subject("line " + std::to_string(line_number));
+    }
     Token token;
+    const std::size_t token_start = index;
     const bool starts_with_quote = current == '"';
     bool closed_last = false;
     while (index < line.size() && line[index] != ' ' && line[index] != '\t') {
@@ -96,13 +107,11 @@ Result<std::vector<Token>> tokenize(std::string_view line, std::size_t line_numb
     }
     token.quoted = starts_with_quote && closed_last && token.quoted_ranges.size() == 1 &&
                    token.quoted_ranges.front().first == 0;
-    if (token.text.size() > limits::kMaxImportLineBytes) {
+    if (index - token_start > kMaxTokenBytes) {
       return Error(ErrorCode::TextTooLong, "token exceeds the configured bound")
           .with_subject("line " + std::to_string(line_number));
     }
-    if (!token.text.empty()) {
-      tokens.push_back(std::move(token));
-    }
+    tokens.push_back(std::move(token));
   }
   return tokens;
 }
@@ -116,7 +125,10 @@ bool split_key_value(const Token& token, KeyValue& out) {
   if (token.quoted) {
     return false;
   }
-  const std::size_t separator = token.text.find('=');
+  std::size_t separator = token.text.find('=');
+  while (separator != std::string::npos && !token.separator_at(separator)) {
+    separator = token.text.find('=', separator + 1);
+  }
   if (separator == std::string::npos || separator == 0) {
     return false;
   }
@@ -125,6 +137,17 @@ bool split_key_value(const Token& token, KeyValue& out) {
   out.value.quoted = !out.value.quoted_ranges.empty() && out.value.quoted_ranges.front().first == 0 &&
                      out.value.quoted_ranges.front().second == out.value.text.size();
   return true;
+}
+
+/// Free text is ASCII unless it is quoted.
+Result<void> require_ascii_outside_quotes(const Token& token, std::size_t line_number) {
+  for (std::size_t index = 0; index < token.text.size(); ++index) {
+    if (static_cast<unsigned char>(token.text[index]) >= 0x80 && token.separator_at(index)) {
+      return Error(ErrorCode::MalformedRecord, "a value with non-ASCII bytes must be quoted")
+          .with_subject("line " + std::to_string(line_number));
+    }
+  }
+  return ok();
 }
 
 Result<std::uint64_t> parse_u64(std::string_view text, const char* what, std::size_t line_number) {
@@ -163,8 +186,7 @@ Result<ExternalRef> parse_external_ref(const Token& token, ExternalRefKind defau
     std::size_t at = std::string::npos;
     for (std::size_t index = identity.size(); index > 0; --index) {
       const std::size_t candidate = index - 1;
-      if (identity[candidate] == '@' && token.separator_at(candidate + (colon == std::string::npos ? 0 : colon + 1)) &&
-          candidate > 0) {
+      if (identity[candidate] == '@' && token.separator_at(candidate + (colon == std::string::npos ? 0 : colon + 1))) {
         at = candidate;
         break;
       }
@@ -214,6 +236,7 @@ Result<void> apply_node_key(Node& node, const KeyValue& entry, const LineContext
   const std::string& key = entry.key;
   const Token& value = entry.value;
   if (key == "name") {
+    PWR_TRYV(require_ascii_outside_quotes(value, context.number));
     if (!is_valid_display_text(value.text, limits::kMaxDisplayNameBytes)) {
       return Error(ErrorCode::TextTooLong, "node display name is invalid or too long").with_subject(context.subject());
     }
@@ -394,6 +417,28 @@ Result<void> apply_node_key(Node& node, const KeyValue& entry, const LineContext
       .with_subject(context.subject() + " key=" + key);
 }
 
+/// Keys a node of the kind cannot do without (consumer is checked on its own).
+std::vector<std::string> required_node_keys(NodeKind kind) {
+  switch (kind) {
+    case NodeKind::UtilityFeed:
+      return {"class"};
+    case NodeKind::Switchgear:
+    case NodeKind::Bus:
+    case NodeKind::Pdu:
+      return {"kind", "voltage"};
+    case NodeKind::Transformer:
+      return {"primary", "secondary"};
+    case NodeKind::Ups:
+      return {"topology"};
+    case NodeKind::Circuit:
+    case NodeKind::TransferLink:
+      return {"kind"};
+    case NodeKind::LoadAttachmentPoint:
+      return {"attachment"};
+  }
+  return {};
+}
+
 NodeAttributes default_attributes(NodeKind kind) {
   switch (kind) {
     case NodeKind::UtilityFeed:
@@ -421,9 +466,13 @@ NodeAttributes default_attributes(NodeKind kind) {
 std::string quote(std::string_view value) { return escape_text(value); }
 
 std::string external_ref_text(const ExternalRef& reference) {
-  const bool needs_quoting = reference.identity.find(':') != std::string::npos ||
-                             reference.identity.find('@') != std::string::npos ||
-                             reference.identity.find(' ') != std::string::npos;
+  // Whatever would end the token, start a comment or a quote, or is not ASCII.
+  const bool needs_quoting =
+      std::any_of(reference.identity.begin(), reference.identity.end(), [](char character) {
+        const auto byte = static_cast<unsigned char>(character);
+        return byte <= 0x20 || byte >= 0x7F || byte == ':' || byte == '@' || byte == '#' || byte == '"' ||
+               byte == '\\';
+      });
   std::string out;
   out.append(to_token(reference.kind));
   out.push_back(':');
@@ -435,9 +484,24 @@ std::string external_ref_text(const ExternalRef& reference) {
   return out;
 }
 
-}  // namespace
+/// The spelling of a group member: its declared one, unless that names something
+/// else than the member. Quoted when it would read as a requirement or as a
+/// member with a failure domain.
+std::string member_text(const Topology& topology, const RedundancyMember& member) {
+  const auto declared = NodeId::parse(member.declared);
+  bool names_the_member = false;
+  if (declared.has_value()) {
+    const auto resolved = topology.resolve(*declared);
+    names_the_member = resolved.has_value() && *resolved == member.node;
+  }
+  const std::string& spelling = names_the_member ? member.declared : member.node.str();
+  const bool needs_quoting = spelling.find(':') != std::string::npos || spelling.rfind("require-", 0) == 0;
+  return needs_quoting ? quote(spelling) : spelling;
+}
 
-Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
+/// Parses the document; line_number is the line an error comes from, 0 when it
+/// is about the document as a whole.
+Result<TopologyDraft> parse_lines(std::string_view text, ImportStats* stats, std::size_t& line_number) {
   if (text.size() > limits::kMaxImportBytes) {
     return Error(ErrorCode::LimitExceeded, "import document exceeds the configured bound");
   }
@@ -449,7 +513,6 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
   std::unordered_set<std::string> node_spellings;
 
   std::size_t cursor = 0;
-  std::size_t line_number = 0;
   while (cursor <= text.size()) {
     const std::size_t newline = text.find('\n', cursor);
     std::string_view raw_line = newline == std::string_view::npos ? text.substr(cursor) : text.substr(cursor, newline - cursor);
@@ -525,23 +588,30 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
         return Error(ErrorCode::DuplicateField, "provenance is declared more than once")
             .with_subject(context.subject());
       }
-      std::string producer = component_id().empty() ? std::string("unknown") : std::string(component_id());
+      std::string producer;
       ProvenanceOrigin origin = ProvenanceOrigin::Authored;
       std::string witness;
       std::optional<ExternalRef> source;
       AuthorityEpoch authority_epoch{};
+      std::unordered_set<std::string> keys;
       for (std::size_t index = 1; index < tokens.size(); ++index) {
         KeyValue entry;
         if (!split_key_value(tokens[index], entry)) {
           return Error(ErrorCode::MalformedRecord, "provenance fields must be key=value")
               .with_subject(context.subject());
         }
+        if (!keys.insert(entry.key).second) {
+          return Error(ErrorCode::DuplicateField, "duplicate provenance key")
+              .with_subject(context.subject() + " key=" + entry.key);
+        }
         if (entry.key == "producer") {
+          PWR_TRYV(require_ascii_outside_quotes(entry.value, line_number));
           producer = entry.value.text;
         } else if (entry.key == "origin") {
           PWR_TRY(parsed, parse_provenance_origin(entry.value.text));
           origin = parsed;
         } else if (entry.key == "witness") {
+          PWR_TRYV(require_ascii_outside_quotes(entry.value, line_number));
           witness = entry.value.text;
         } else if (entry.key == "source") {
           PWR_TRY(reference, parse_external_ref(entry.value, ExternalRefKind::Registry, line_number));
@@ -552,6 +622,12 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
         } else {
           return Error(ErrorCode::UnknownEnumToken, "unknown provenance key")
               .with_subject(context.subject() + " key=" + entry.key);
+        }
+      }
+      for (const char* required : {"producer", "origin"}) {
+        if (keys.count(required) == 0) {
+          return Error(ErrorCode::MissingField, "provenance requires producer=<text> and origin=<token>")
+              .with_subject(context.subject() + " key=" + required);
         }
       }
       PWR_TRY(provenance, Provenance::create(std::move(producer), origin, std::move(witness), std::move(source),
@@ -570,13 +646,13 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
       PWR_TRY(kind, parse_node_kind(tokens[2].text));
       NodeAttributes attributes = default_attributes(kind);
       if (kind == NodeKind::LoadAttachmentPoint) {
-        auto* lap = std::get_if<LoadAttachmentPointAttributes>(&attributes);
-        lap->consumer.kind = ExternalRefKind::Consumer;
+        std::get<LoadAttachmentPointAttributes>(attributes).consumer.kind = ExternalRefKind::Consumer;
       }
       Node node;
       node.id = id;
       node.attributes = attributes;
       std::unordered_set<std::string> keys;
+      std::optional<KeyValue> consumer_kind;  // speaks about consumer=, wherever it stands
       for (std::size_t index = 3; index < tokens.size(); ++index) {
         KeyValue entry;
         if (!split_key_value(tokens[index], entry)) {
@@ -586,13 +662,25 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
         if (entry.key != "ref" && !keys.insert(entry.key).second) {
           return Error(ErrorCode::DuplicateField, "duplicate node key").with_subject(context.subject() + " key=" + entry.key);
         }
+        if (kind == NodeKind::LoadAttachmentPoint && entry.key == "consumer-kind") {
+          consumer_kind = std::move(entry);
+          continue;
+        }
         PWR_TRYV(apply_node_key(node, entry, context, draft));
       }
+      if (consumer_kind.has_value()) {
+        PWR_TRYV(apply_node_key(node, *consumer_kind, context, draft));
+      }
       if (kind == NodeKind::LoadAttachmentPoint) {
-        const auto* lap = std::get_if<LoadAttachmentPointAttributes>(&node.attributes);
-        if (lap->consumer.identity.empty()) {
+        if (std::get<LoadAttachmentPointAttributes>(node.attributes).consumer.identity.empty()) {
           return Error(ErrorCode::MissingField, "load attachment point requires consumer=<external identity>")
               .with_subject(context.subject());
+        }
+      }
+      for (const std::string& required : required_node_keys(kind)) {
+        if (keys.count(required) == 0) {
+          return Error(ErrorCode::MissingField, "node lacks a key its kind requires")
+              .with_subject(context.subject() + " key=" + required);
         }
       }
       if (!node_spellings.insert(node.id.str()).second) {
@@ -646,30 +734,39 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
       bool distinct_domains = false;
       bool independent_paths = false;
       std::vector<RedundancyMember> members;
+      std::unordered_set<std::string> keys;
       for (std::size_t index = 2; index < tokens.size(); ++index) {
         KeyValue entry;
-        if (split_key_value(tokens[index], entry)) {
+        // No key contains ':'; that is a member whose failure domain contains '='.
+        if (split_key_value(tokens[index], entry) && entry.key.find(':') == std::string::npos) {
+          if (!keys.insert(entry.key).second) {
+            return Error(ErrorCode::DuplicateField, "duplicate group key")
+                .with_subject(context.subject() + " key=" + entry.key);
+          }
           if (entry.key == "scheme") {
             PWR_TRY(parsed, parse_redundancy_scheme(entry.value.text));
             scheme = parsed;
             continue;
           }
           if (entry.key == "name") {
+            PWR_TRYV(require_ascii_outside_quotes(entry.value, line_number));
             name = entry.value.text;
             continue;
           }
           return Error(ErrorCode::UnknownEnumToken, "unknown group key")
               .with_subject(context.subject() + " key=" + entry.key);
         }
-        if (tokens[index].text == "require-distinct-failure-domains") {
+        // In quotes it is a member of that name.
+        const bool requirement = tokens[index].text.rfind("require-", 0) == 0 && tokens[index].separator_at(0);
+        if (requirement && tokens[index].text == "require-distinct-failure-domains") {
           distinct_domains = true;
           continue;
         }
-        if (tokens[index].text == "require-independent-paths") {
+        if (requirement && tokens[index].text == "require-independent-paths") {
           independent_paths = true;
           continue;
         }
-        if (tokens[index].text.rfind("require-", 0) == 0) {
+        if (requirement) {
           return Error(ErrorCode::UnknownEnumToken, "unknown group requirement")
               .with_subject(context.subject() + " " + tokens[index].text);
         }
@@ -710,9 +807,14 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
       std::uint32_t max_energized = 0;
       std::string name;
       std::vector<Endpoint> members;
+      std::unordered_set<std::string> keys;
       for (std::size_t index = 2; index < tokens.size(); ++index) {
         KeyValue entry;
         if (split_key_value(tokens[index], entry)) {
+          if (!keys.insert(entry.key).second) {
+            return Error(ErrorCode::DuplicateField, "duplicate exclusivity key")
+                .with_subject(context.subject() + " key=" + entry.key);
+          }
           if (entry.key == "max") {
             PWR_TRY(value, parse_u64(entry.value.text, "exclusivity maximum", line_number));
             if (value > 0xFFFFFFFFull) {
@@ -723,6 +825,7 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
             continue;
           }
           if (entry.key == "name") {
+            PWR_TRYV(require_ascii_outside_quotes(entry.value, line_number));
             name = entry.value.text;
             continue;
           }
@@ -743,6 +846,7 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
         .with_subject(context.subject() + " command=" + tokens[0].text);
   }
 
+  line_number = 0;
   if (!facility_seen) {
     return Error(ErrorCode::MissingField, "import document must declare exactly one facility");
   }
@@ -758,8 +862,28 @@ Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
   return draft;
 }
 
+}  // namespace
+
+Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats) {
+  std::size_t line_number = 0;
+  Result<TopologyDraft> parsed = parse_lines(text, stats, line_number);
+  if (parsed.has_value() || line_number == 0) {
+    return parsed;
+  }
+  // Every error of a line says which one: as its subject, or beside the subject it has.
+  Error error = parsed.error();
+  const std::string line = "line " + std::to_string(line_number);
+  if (error.subject().empty()) {
+    error.with_subject(line);
+  } else if (error.subject() != line && error.subject().rfind(line + " ", 0) != 0) {
+    error.with_detail(line);
+  }
+  return error;
+}
+
 std::string export_import(const Topology& topology) {
   std::ostringstream out;
+  out.imbue(std::locale::classic());  // numbers without the grouping of the program's locale
   out << "# power topology ptg export of generation " << topology.generation().value() << "\n";
   out << "# digest " << topology.digest().to_hex() << "\n";
   out << "# this rendering is a diagnostic view; the canonical form is the encoded generation\n";
@@ -879,7 +1003,7 @@ std::string export_import(const Topology& topology) {
       out << " require-independent-paths";
     }
     for (const RedundancyMember& member : group.members) {
-      out << " " << member.declared;
+      out << " " << member_text(topology, member);
       if (member.failure_domain.has_value()) {
         out << ":" << external_ref_text(*member.failure_domain);
       }

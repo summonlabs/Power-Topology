@@ -79,6 +79,40 @@ std::string from_wide(const std::wstring& wide) {
   return narrow;
 }
 
+// Another program that looks at a file, for example a scanner, makes the host refuse an open for
+// a moment. That says nothing about the file: the open is repeated for about as long as a
+// replacement is.
+bool wait_out(DWORD error, const std::wstring& path, int attempt) {
+  if (attempt >= 100) {
+    return false;
+  }
+  if (error == ERROR_ACCESS_DENIED) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0) {
+      return false;
+    }
+  } else if (error != ERROR_SHARING_VIOLATION) {
+    return false;
+  }
+  Sleep(attempt < 20 ? 1 : 20);
+  return true;
+}
+
+HANDLE open_patiently(const std::wstring& path, DWORD access, DWORD share, DWORD disposition, DWORD flags) {
+  for (int attempt = 0;; ++attempt) {
+    const HANDLE handle = CreateFileW(path.c_str(), access, share, nullptr, disposition, flags, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      return handle;
+    }
+    const DWORD error = GetLastError();
+    if (!wait_out(error, path, attempt)) {
+      SetLastError(error);
+      return handle;
+    }
+  }
+}
+
 std::uint64_t file_size_of(HANDLE handle) {
   LARGE_INTEGER size{};
   if (GetFileSizeEx(handle, &size) == 0) {
@@ -88,11 +122,11 @@ std::uint64_t file_size_of(HANDLE handle) {
 }
 #endif
 
+#if defined(_WIN32)
 bool is_ascii_alpha(char character) noexcept {
   return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
 }
-
-bool is_ascii_digit(char character) noexcept { return character >= '0' && character <= '9'; }
+#endif
 
 bool equals_ignore_case(std::string_view lhs, std::string_view rhs) noexcept {
   if (lhs.size() != rhs.size()) {
@@ -243,7 +277,10 @@ Result<PathInfo> inspect_path(const std::string& path) {
   PathInfo info;
 #if defined(_WIN32)
   PWR_TRY(wide, to_wide(path));
-  const DWORD attributes = GetFileAttributesW(wide.c_str());
+  DWORD attributes = GetFileAttributesW(wide.c_str());
+  for (int attempt = 0; attributes == INVALID_FILE_ATTRIBUTES && wait_out(GetLastError(), wide, attempt); ++attempt) {
+    attributes = GetFileAttributesW(wide.c_str());
+  }
   if (attributes == INVALID_FILE_ATTRIBUTES) {
     const DWORD error = GetLastError();
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
@@ -256,11 +293,15 @@ Result<PathInfo> inspect_path(const std::string& path) {
   info.is_reparse_point = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   info.is_regular = !info.is_directory && !info.is_reparse_point;
   if (info.is_regular) {
-    PWR_TRY(wide_path, to_wide(path));
-    HANDLE handle = CreateFileW(wide_path.c_str(), FILE_READ_ATTRIBUTES | FILE_READ_DATA,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    // Asking for the attributes alone never disturbs anybody and is never refused because
+    // somebody else has the file open.
+    HANDLE handle = open_patiently(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT);
     if (handle == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        return PathInfo{};  // replaced or removed since the first look
+      }
       return Error(ErrorCode::IoError, windows_error_text("CreateFile"));
     }
     BY_HANDLE_FILE_INFORMATION handle_info{};
@@ -362,6 +403,9 @@ Result<std::vector<std::string>> list_directory(const std::string& path) {
   if (!info.exists || !info.is_directory) {
     return Error(ErrorCode::StoreNotFound, "directory does not exist").with_subject(path);
   }
+  if (info.is_reparse_point) {
+    return Error(ErrorCode::PathTraversal, "directory is a reparse point").with_subject(path);
+  }
   std::vector<std::string> names;
 #if defined(_WIN32)
   PWR_TRY(wide, to_wide(path));
@@ -433,9 +477,13 @@ Result<std::string> read_file(const std::string& path, std::size_t max_bytes) {
 
 #if defined(_WIN32)
   PWR_TRY(wide, to_wide(path));
-  HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  HANDLE handle = open_patiently(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT);
   if (handle == INVALID_HANDLE_VALUE) {
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+      return Error(ErrorCode::StoreNotFound, "file does not exist").with_subject(path);
+    }
     return Error(ErrorCode::IoError, windows_error_text("CreateFile")).with_subject(path);
   }
   // The size is taken from the open file, not from the query by path above: a
@@ -523,8 +571,8 @@ Result<void> write_file(const std::string& path, std::string_view bytes, bool du
   }
 #if defined(_WIN32)
   PWR_TRY(wide, to_wide(path));
-  HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ,
-                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  HANDLE handle = open_patiently(wide, GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT);
   if (handle == INVALID_HANDLE_VALUE) {
     return Error(ErrorCode::IoError, windows_error_text("CreateFile")).with_subject(path);
   }
@@ -720,8 +768,8 @@ FileLock& FileLock::operator=(FileLock&& other) noexcept {
 Result<FileLock> FileLock::acquire(const std::string& path, std::string_view owner_text) {
   PWR_TRYV(validate_path_spelling(path));
   PWR_TRY(wide, to_wide(path));
-  HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE handle = open_patiently(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL);
   if (handle == INVALID_HANDLE_VALUE) {
     return Error(ErrorCode::IoError, windows_error_text("CreateFile")).with_subject(path);
   }
@@ -809,6 +857,14 @@ Result<void> FileLock::release() {
 
 bool FileLock::held() const noexcept { return handle_ != nullptr; }
 #endif
+
+void pause_briefly() {
+#if defined(_WIN32)
+  Sleep(1);
+#else
+  (void)usleep(1000);
+#endif
+}
 
 void terminate_process_now(int code) {
 #if defined(_WIN32)

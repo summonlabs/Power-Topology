@@ -5,6 +5,7 @@
 
 #include <string>
 
+#include "canonical_internal.hpp"
 #include "dccp/power_topology/canonical.hpp"
 #include "validate_internal.hpp"
 
@@ -29,9 +30,15 @@ Digest mutation_content_digest(const TopologyDraft& draft) {
   const Result<std::string> encoded =
       encode_topology(header, tables.nodes, tables.edges, tables.groups, tables.aliases, tables.constraints);
   if (!encoded.has_value()) {
-    // An un-encodable draft has no content digest; the caller reports the
-    // encode error itself. A stable sentinel keeps this function total.
-    return digest_bytes("power-topology/unencodable-draft/" + std::string(error_code_name(encoded.error().code())));
+    // An un-encodable draft has no canonical image; the caller reports the
+    // encode error itself. Its values as they are keep this function total and
+    // two different drafts apart; the prefix keeps them apart from every image.
+    std::string content = "power-topology/unencodable-draft/" + std::string(error_code_name(encoded.error().code()));
+    const Result<std::string> verbatim = internal::encode_verbatim(header, tables);
+    if (verbatim.has_value()) {
+      content.append("/").append(verbatim.value());
+    }
+    return digest_bytes(content);
   }
   return digest_bytes(encoded.value());
 }

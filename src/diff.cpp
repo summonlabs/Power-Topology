@@ -24,8 +24,15 @@ const T* find_by_id(const std::vector<T>& items, const std::string& id) {
   return nullptr;
 }
 
+/// Text that was preserved verbatim, safe to print: escaped and quoted only when
+/// a byte of it needs that.
+std::string printable(const std::string& text) {
+  std::string escaped = escape_text(text);
+  return escaped.size() == text.size() + 2 ? text : escaped;
+}
+
 std::string describe_reference(const ExternalRef& reference) {
-  return std::string(to_token(reference.kind)) + ":" + reference.identity + "@" +
+  return std::string(to_token(reference.kind)) + ":" + printable(reference.identity) + "@" +
          std::to_string(reference.generation.value());
 }
 
@@ -34,7 +41,6 @@ std::vector<std::string> node_field_differences(const Node& before, const Node& 
   if (before.kind() != after.kind()) {
     differences.push_back(std::string("kind=") + std::string(to_token(before.kind())) + "->" +
                           std::string(to_token(after.kind())));
-    return differences;  // attributes of a different kind are not comparable
   }
   if (before.display_name != after.display_name) {
     differences.push_back("display_name=" + escape_text(before.display_name) + "->" + escape_text(after.display_name));
@@ -49,6 +55,10 @@ std::vector<std::string> node_field_differences(const Node& before, const Node& 
                               "->" + describe_reference(after.references[index]));
       }
     }
+  }
+
+  if (before.kind() != after.kind()) {
+    return differences;  // attributes of a different kind are not comparable
   }
 
   const auto optional_voltage = [](const std::optional<VoltageClass>& value) {
@@ -212,6 +222,58 @@ std::string constraint_text(const ExclusivityConstraint& constraint) {
   return "max=" + std::to_string(constraint.max_energized) + " members=" + std::to_string(constraint.members.size());
 }
 
+std::string member_text(const RedundancyMember& member) {
+  std::string out = member.node.str();
+  if (member.declared != member.node.str()) {
+    out += " declared=" + printable(member.declared);
+  }
+  if (member.failure_domain.has_value()) {
+    out += " " + describe_reference(*member.failure_domain);
+  }
+  return out;
+}
+
+void append_change(std::string& out, const std::string& change) {
+  out += (out.empty() ? "" : ", ") + change;
+}
+
+/// Every position at which two member lists differ, e.g. "member[1]=pdu-b->pdu-c".
+void append_member_changes(std::string& out, const auto& before, const auto& after, const auto& text_of) {
+  for (std::size_t index = 0; index < std::max(before.size(), after.size()); ++index) {
+    const std::string before_text = index < before.size() ? text_of(before[index]) : std::string("not_declared");
+    const std::string after_text = index < after.size() ? text_of(after[index]) : std::string("not_declared");
+    if (before_text != after_text) {
+      append_change(out, "member[" + std::to_string(index) + "]=" + before_text + "->" + after_text);
+    }
+  }
+}
+
+/// Field-level differences of two groups with one identity; empty when equal.
+std::string group_changes(const RedundancyGroup& before, const RedundancyGroup& after) {
+  std::string out;
+  if (group_text(before) != group_text(after)) {
+    append_change(out, group_text(before) + " -> " + group_text(after));
+  }
+  if (before.display_name != after.display_name) {
+    append_change(out, "display_name=" + escape_text(before.display_name) + "->" + escape_text(after.display_name));
+  }
+  append_member_changes(out, before.members, after.members, member_text);
+  return out;
+}
+
+/// Field-level differences of two constraints with one identity; empty when equal.
+std::string constraint_changes(const ExclusivityConstraint& before, const ExclusivityConstraint& after) {
+  std::string out;
+  if (constraint_text(before) != constraint_text(after)) {
+    append_change(out, constraint_text(before) + " -> " + constraint_text(after));
+  }
+  if (before.display_name != after.display_name) {
+    append_change(out, "display_name=" + escape_text(before.display_name) + "->" + escape_text(after.display_name));
+  }
+  append_member_changes(out, before.members, after.members, endpoint_text);
+  return out;
+}
+
 /// Nodes reachable from any structural source, following Feeds and Tie edges.
 std::unordered_set<std::string> reachable_from_sources(const Topology& topology) {
   std::unordered_set<std::string> reachable;
@@ -247,7 +309,8 @@ std::unordered_set<std::string> reachable_from_sources(const Topology& topology)
 }
 
 void diff_simple(const auto& before, const auto& after, DiffChangeKind added, DiffChangeKind removed,
-                 DiffChangeKind changed, const auto& text_of, std::vector<DiffEntry>& entries) {
+                 DiffChangeKind changed, const auto& text_of, const auto& changes_of,
+                 std::vector<DiffEntry>& entries) {
   std::size_t lhs = 0;
   std::size_t rhs = 0;
   while (lhs < before.size() || rhs < after.size()) {
@@ -262,10 +325,9 @@ void diff_simple(const auto& before, const auto& after, DiffChangeKind added, Di
       continue;
     }
     if (before[lhs].id == after[rhs].id) {
-      const std::string before_text = text_of(before[lhs]);
-      const std::string after_text = text_of(after[rhs]);
-      if (before_text != after_text) {
-        entries.push_back({changed, after[rhs].id.str(), before_text + " -> " + after_text});
+      const std::string changes = changes_of(before[lhs], after[rhs]);
+      if (!changes.empty()) {
+        entries.push_back({changed, after[rhs].id.str(), changes});
       }
       ++lhs;
       ++rhs;
@@ -421,7 +483,7 @@ Result<TopologyDiff> diff_topologies(const Topology& before, const Topology& aft
   }
 
   diff_simple(before.groups(), after.groups(), DiffChangeKind::GroupAdded, DiffChangeKind::GroupRemoved,
-              DiffChangeKind::GroupChanged, group_text, diff.entries);
+              DiffChangeKind::GroupChanged, group_text, group_changes, diff.entries);
   // An alias whose target changed is reported as a removal plus an addition:
   // the identity of an alias is its meaning.
   lhs = 0;
@@ -463,7 +525,8 @@ Result<TopologyDiff> diff_topologies(const Topology& before, const Topology& aft
     }
   }
   diff_simple(before.constraints(), after.constraints(), DiffChangeKind::ConstraintAdded,
-              DiffChangeKind::ConstraintRemoved, DiffChangeKind::ConstraintChanged, constraint_text, diff.entries);
+              DiffChangeKind::ConstraintRemoved, DiffChangeKind::ConstraintChanged, constraint_text,
+              constraint_changes, diff.entries);
 
   std::sort(diff.entries.begin(), diff.entries.end(), [](const DiffEntry& lhs_entry, const DiffEntry& rhs_entry) {
     if (lhs_entry.kind != rhs_entry.kind) {

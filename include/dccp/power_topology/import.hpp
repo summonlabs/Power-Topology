@@ -23,14 +23,15 @@ namespace dccp::power_topology {
 ///   * tokens are separated by single spaces or tabs; a token containing spaces
 ///     must be quoted with the escape syntax of escape_text();
 ///   * the grammar is ASCII: any non-ASCII byte in a command keyword, key or
-///     unquoted value is rejected;
+///     unquoted value is rejected (only the identity of an <extref> is also read
+///     unquoted, because earlier exports wrote it that way);
 ///   * unknown keys, duplicate keys, missing required keys and out-of-range
 ///     numbers are rejected with a stable error code, never ignored.
 ///
 /// Commands:
 ///
 ///   facility <extref>                       (exactly once, required)
-///   provenance producer=<text> origin=<token> witness=<text>
+///   provenance producer=<text> origin=<token> [witness=<text>]
 ///              [source=<extref>] [authority-epoch=<n>]
 ///   node <id> <kind> [key=value ...]
 ///   edge <edge-id> feeds <node>.<port> -> <node>.<port>
@@ -43,8 +44,9 @@ namespace dccp::power_topology {
 ///   exclusive <constraint-id> max=<n> [name=<text>] <node>.<port> ...
 ///
 /// where `<extref>` is `[<kind>:]<identity>[@<generation>]` with <kind> one of
-/// the ExternalRefKind tokens, `<kind>` for nodes is a NodeKind token, and the
-/// per-kind keys are:
+/// the ExternalRefKind tokens, `<kind>` for nodes is a NodeKind token, a member
+/// whose identity contains ':' or begins with "require-" is written in quotes,
+/// and the per-kind keys are:
 ///
 ///   utility_feed          class=<feed-class> [voltage=<voltage-class>]
 ///   switchgear            kind=<switchgear-kind> voltage=<voltage-class>
@@ -81,7 +83,8 @@ struct ImportStats {
 /// Parses an import document into a draft. Does not validate structure: the
 /// draft is validated by Topology::create, which reports the primary structural
 /// error. Parse errors are reported with the offending line number in
-/// Error::subject as "line <n>".
+/// Error::subject as "line <n>"; an error whose subject is the offending text or
+/// identity carries "line <n>" in Error::details.
 Result<TopologyDraft> parse_import(std::string_view text, ImportStats* stats = nullptr);
 
 /// Renders a generation in the import grammar. Used by the CLI for

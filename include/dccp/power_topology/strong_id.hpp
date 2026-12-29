@@ -72,7 +72,7 @@ class StrongId {
     if (!is_valid_identifier_syntax(raw)) {
       return Error(ErrorCode::MalformedIdentifier,
                    "identifier does not match the canonical grammar (1..128 bytes, ASCII "
-                   "alphanumeric first/last byte, interior [A-Za-z0-9._:-])")
+                   "alphanumeric first/last byte, interior [A-Za-z0-9.:-])")
           .with_subject(std::string(raw.substr(0, 160)));
     }
     return StrongId(std::string(raw));

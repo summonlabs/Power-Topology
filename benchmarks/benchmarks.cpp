@@ -114,12 +114,14 @@ std::string fixed(double value) {
 }
 
 std::string join_path(const std::string& root, const std::string& name) {
-  return (std::filesystem::path(root) / name).string();
+  // The store layer refuses a "." component, which the default root begins with.
+  return (std::filesystem::path(root) / name).lexically_normal().string();
 }
 
 std::size_t remove_tree(const std::string& path) {
-  std::error_code ignored;
-  return std::filesystem::remove_all(path, ignored);
+  std::error_code failed;
+  const auto removed = std::filesystem::remove_all(path, failed);
+  return failed ? 0 : static_cast<std::size_t>(removed);
 }
 
 // ---------------------------------------------------------------------------
@@ -463,17 +465,23 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // Remove anything left by an earlier run, then make sure the root exists:
-  // every benchmark store is created underneath it and the store layer only
-  // creates the leaf directory.
-  remove_tree(options.root);
-  {
-    std::error_code ignored;
-    std::filesystem::create_directories(options.root, ignored);
-    if (!std::filesystem::is_directory(options.root)) {
-      std::cout << "error: cannot create the benchmark store root: " << options.root << '\n';
-      return 1;
+  // Every benchmark store is created in a folder of this run below the root.
+  // Whatever else the root holds belongs to somebody else and stays.
+  std::error_code ignored;
+  const bool root_is_new = std::filesystem::create_directories(options.root, ignored);
+  std::string run_root;
+  if (std::filesystem::is_directory(options.root, ignored)) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int number = 0; run_root.empty() && number < 1000; ++number) {
+      const std::string candidate = join_path(options.root, "run-" + std::to_string(stamp) + "-" + std::to_string(number));
+      if (std::filesystem::create_directory(candidate, ignored)) {
+        run_root = candidate;
+      }
     }
+  }
+  if (run_root.empty()) {
+    std::cout << "error: cannot create the benchmark store root: " << options.root << '\n';
+    return 1;
   }
 
   for (const std::size_t scale : scales) {
@@ -594,7 +602,7 @@ int main(int argc, char** argv) {
 
     // (4) full durable publication into a fresh store.
     {
-      const std::string store_root_prefix = join_path(options.root, "pub-" + std::to_string(scale));
+      const std::string store_root_prefix = join_path(run_root, "pub-" + std::to_string(scale));
       const TopologyDraft* draft_handle = &draft;
       const StoreId* store_id_handle = &parsed_store_id.value();
       const ExternalRef* facility_handle = &parsed_facility.value();
@@ -609,14 +617,14 @@ int main(int argc, char** argv) {
         remove_tree(store_root);
         const StoreOptions store_options = store_options_for(store_root);
         const auto start = std::chrono::steady_clock::now();
-        auto created = Store::create(store_options, *store_id_handle, *facility_handle);
-        if (!created.has_value()) {
-          error = created.error().to_string();
+        auto opened = Store::create(store_options, *store_id_handle, *facility_handle);
+        if (!opened.has_value()) {
+          error = opened.error().to_string();
           remove_tree(store_root);
           ++(*failed);
           return false;
         }
-        Store store = std::move(created.value());
+        Store store = std::move(opened.value());
         auto info = store.info();
         if (!info.has_value()) {
           error = info.error().to_string();
@@ -659,7 +667,7 @@ int main(int argc, char** argv) {
 
     // (5) load the head generation from a store with one committed generation.
     {
-      const std::string store_root = join_path(options.root, "load-" + std::to_string(scale));
+      const std::string store_root = join_path(run_root, "load-" + std::to_string(scale));
       remove_tree(store_root);
       auto created_store = Store::create(store_options_for(store_root), parsed_store_id.value(), parsed_facility.value());
       std::string setup_error;
@@ -715,7 +723,7 @@ int main(int argc, char** argv) {
 
     // (6) complete verification of a store with three committed generations.
     {
-      const std::string store_root = join_path(options.root, "verify-" + std::to_string(scale));
+      const std::string store_root = join_path(run_root, "verify-" + std::to_string(scale));
       remove_tree(store_root);
       auto created_store = Store::create(store_options_for(store_root), parsed_store_id.value(), parsed_facility.value());
       std::string setup_error;
@@ -844,7 +852,11 @@ int main(int argc, char** argv) {
     print_measurement(measurement);
   }
 
-  const std::size_t leftover = remove_tree(options.root);
+  const std::size_t leftover = remove_tree(run_root);
+  const bool run_gone = !std::filesystem::exists(run_root);
+  if (root_is_new) {
+    std::filesystem::remove(options.root, ignored);  // only when it is empty
+  }
   const bool root_gone = !std::filesystem::exists(options.root);
   std::cout << "\ncleanup: store_root=" << options.root << " entries_removed=" << leftover
             << " stores_removed=" << stores_removed << " removal_failures=" << stores_failed
@@ -855,7 +867,7 @@ int main(int argc, char** argv) {
     std::cout << "FAILED: at least one operation could not be completed on this host\n";
     return 1;
   }
-  if (!root_gone || stores_failed != 0) {
+  if (!run_gone || stores_failed != 0) {
     std::cout << "FAILED: benchmark residue was left behind\n";
     return 1;
   }

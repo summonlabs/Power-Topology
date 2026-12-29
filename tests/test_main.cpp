@@ -231,9 +231,13 @@ int run_all(int argc, char** argv) {
     }
   }
   std::string filter;
+  std::string only;
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
-    if (argument.rfind("--seed=", 0) == 0) {
+    if (argument == "--case" && index + 1 < argc) {
+      // Exactly the one case of that name; the exit status is 2 when there is none.
+      only = argv[++index];
+    } else if (argument.rfind("--seed=", 0) == 0) {
       g_seed = std::strtoull(argument.c_str() + 7, nullptr, 10);
     } else if (argument.rfind("--filter=", 0) == 0) {
       filter = argument.substr(9);
@@ -256,7 +260,7 @@ int run_all(int argc, char** argv) {
   std::size_t run = 0;
   for (const TestCase& test : registry()) {
     const std::string full = test.suite + "." + test.name;
-    if (!filter.empty() && full.find(filter) == std::string::npos) {
+    if ((!filter.empty() && full.find(filter) == std::string::npos) || (!only.empty() && test.name != only)) {
       continue;
     }
     ++run;
@@ -300,6 +304,9 @@ int run_all(int argc, char** argv) {
     for (const std::string& name : failures) {
       std::cout << "  " << name << std::endl;
     }
+  }
+  if (!only.empty() && run == 0) {
+    return 2;
   }
   return failed == 0 ? 0 : 1;
 }

@@ -158,15 +158,31 @@ void report_rejection(std::string_view label, const Error& error, ErrorCode expe
         std::string(label) + " is refused with " + std::string(dccp::power_topology::error_code_name(expected)));
 }
 
+/// Removes the store an earlier run of this program left behind. Nothing else is touched: whatever other
+/// content the folder has makes Store::create refuse it.
+void remove_own_store(const std::string& root, const StoreId& store_id) {
+  StoreOptions options;
+  options.root = root;
+  options.mode = StoreMode::ReadOnly;
+  {
+    const auto existing = Store::open(options);
+    if (!existing.has_value() || existing.value().store_id() != store_id) {
+      return;
+    }
+  }
+  std::error_code ignored;
+  for (const std::string_view name :
+       {"manifest", "manifest.prev", "floor", "lock", "generations", "idem", "staging", "quarantine"}) {
+    std::filesystem::remove_all(std::filesystem::path(root) / name, ignored);
+  }
+}
+
 int run(const std::string& root) {
   using namespace dccp::power_topology;
 
   std::cout << "power_topology " << version_string() << " - stale_update example\n";
   std::cout << "boundary: " << systems_boundary() << '\n';
   std::cout << "store root: " << root << '\n';
-
-  std::error_code ignored;
-  std::filesystem::remove_all(root, ignored);
 
   StoreOptions options;
   options.root = root;
@@ -182,6 +198,7 @@ int run(const std::string& root) {
     fail("static inputs", "the embedded store identity or facility reference is not valid");
     return 1;
   }
+  remove_own_store(root, parsed_store_id.value());
 
   const TopologyDraft published_draft = draft_of(kPublishedDocument);
   const TopologyDraft competing_draft = draft_of(kDifferentDocument);

@@ -17,6 +17,7 @@ project(power_topology
         HOMEPAGE_URL "https://github.com/summonlabs/Power-Topology"
         LANGUAGES CXX)
 
+find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -102,6 +103,8 @@ target_include_directories(power_topology
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(power_topology
+  PUBLIC
+    Threads::Threads
   PRIVATE
     $<BUILD_INTERFACE:power_topology_warnings>
     $<BUILD_INTERFACE:power_topology_sanitizers>)
@@ -110,6 +113,8 @@ set_target_properties(power_topology PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
   POSITION_INDEPENDENT_CODE ON
+  # The sources carry no export list, so in a shared build on Windows every symbol is exported.
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   EXPORT_NAME power_topology)
 
 # ---------------------------------------------------------------------------
@@ -201,6 +206,10 @@ if(POWER_TOPOLOGY_BUILD_BENCHMARKS)
   target_link_libraries(power_topology_benchmarks
     PRIVATE dccp::power_topology power_topology_warnings power_topology_sanitizers)
   set_target_properties(power_topology_benchmarks PROPERTIES CXX_EXTENSIONS OFF)
+endif()
+
+if(POWER_TOPOLOGY_BUILD_TESTS)
+  add_subdirectory(tests/contract)
 endif()
 
 # ---------------------------------------------------------------------------

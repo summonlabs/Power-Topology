@@ -53,9 +53,12 @@ inline constexpr std::size_t kMaxIdempotencyRecordBytes = 4096;
 inline constexpr std::size_t kMaxStorePathBytes = 4096;
 inline constexpr std::size_t kMaxGenerationFileBytes = kMaxGenerationBytes + 4096;
 
-/// Import (text) format bounds.
-inline constexpr std::size_t kMaxImportBytes = 32u * 1024u * 1024u;
-inline constexpr std::size_t kMaxImportLineBytes = 8192;
+/// Import (text) format bounds. Every generation the canonical encoding can
+/// hold fits when it is rendered as text: a record is one line, a redundancy
+/// group of kMaxGroupMemberCount members included, and text with every byte
+/// escaped takes less than five times its canonical size.
+inline constexpr std::size_t kMaxImportBytes = 5u * kMaxGenerationBytes;
+inline constexpr std::size_t kMaxImportLineBytes = 16u * 1024u * 1024u;
 inline constexpr std::size_t kMaxImportLines = 400000;
 
 /// Default retention of idempotency records: the most recent N accepted

@@ -6,6 +6,7 @@
 #ifndef DCCP_POWER_TOPOLOGY_SRC_CANONICAL_INTERNAL_HPP
 #define DCCP_POWER_TOPOLOGY_SRC_CANONICAL_INTERNAL_HPP
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -29,7 +30,15 @@ struct DecodedImage {
 
 /// Decodes a canonical generation image. Rejects a truncated, oversized,
 /// malformed or unsupported-version image; never partially applies one.
+/// So is an image that is not in canonical order: it would be a second spelling
+/// of one generation.
 Result<DecodedImage> decode_image(std::string_view bytes);
+
+struct CanonicalTables;
+
+/// Every value of the header and the tables as it is, also those that no
+/// canonical image can hold. No decoder reads it; it tells such drafts apart.
+Result<std::string> encode_verbatim(const TopologyHeader& header, const CanonicalTables& tables);
 
 }  // namespace dccp::power_topology::internal
 

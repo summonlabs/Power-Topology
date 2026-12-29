@@ -277,6 +277,10 @@ class Store {
 
  private:
   struct Impl;
+
+  /// One attempt to open the store, see open().
+  static Result<Store> open_once(const StoreOptions& options);
+
   std::unique_ptr<Impl> impl_;
 };
 

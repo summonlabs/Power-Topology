@@ -416,8 +416,8 @@ struct RedundancyGroup {
 ///
 /// Aliases exist so that producers can use the name they know while the
 /// canonical topology keeps one identity per physical element. An alias id must
-/// not collide with a node id or with another alias id, and an alias must not
-/// target another alias (no chains, no cycles).
+/// not collide with a node id or with another alias id. An alias may target
+/// another alias; every chain has to end at a node (no cycles).
 struct Alias {
   AliasId id;
   NodeId target;

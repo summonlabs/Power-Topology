@@ -258,12 +258,17 @@ bounded, and tested.
 
 **Recovery policy on open.** The committed manifest is read first; the floor is
 required to be present once a generation has been published. If the committed
-publication cannot be verified — manifest unreadable, or head generation missing,
-truncated or digest-mismatched — the store adopts the retained *previous
-committed* publication, and only that: never an uncommitted file, never a partial
-generation, never anything below the durable floor. The adopted state is
-re-verified, the repaired manifest is committed and the mutation epoch is
-advanced, so the superseded writer is fenced. The store then reports
+publication cannot be verified — manifest damaged or missing, or head generation
+missing, truncated or digest-mismatched — the store adopts the *previous
+committed* publication, which a readable manifest names as the parent of its head
+and `manifest.prev` retains for one that is not, and only that: never an
+uncommitted file, never a partial generation, never anything below the durable
+floor. A file the operating system does not let the store read is neither damaged
+nor missing: the open is repeated for about two seconds and then refused, and
+nothing is adopted. The adopted state is re-verified, the repaired manifest is
+committed and the mutation epoch is advanced beyond every one the damaged manifest
+can hold, so the superseded writer is fenced. Accepted-attempt records of
+publications that were rolled back go with them. The store then reports
 `StoreOpenState::Recovered` — never `Fresh` or `Reopened` — so "adopted" is
 never mistaken for "fresh". Content that cannot be verified is moved into
 `quarantine/` (preserved for diagnosis, never adopted, never loaded); content
@@ -385,8 +390,9 @@ section is aspirational.
 |---|---|
 | MSVC 19.44 (VS 2022 Community), C++20, Release, Ninja | builds clean |
 | MSVC 19.44, Debug | builds clean |
+| GCC 14.2 and Clang 19.1 (MinGW-w64), Release | build clean |
 | `/W4 /WX /permissive-` on every first-party target (library, tool, examples, benchmarks, tests) | zero warnings; no warning is suppressed anywhere |
-| AddressSanitizer (`-DPOWER_TOPOLOGY_ENABLE_ASAN=ON`) | see "Limitations" |
+| AddressSanitizer (`-DPOWER_TOPOLOGY_ENABLE_ASAN=ON`), MSVC 19.44 x64 | builds clean, all tests pass |
 
 ### Test suite
 
@@ -444,6 +450,10 @@ library and terminates itself at a documented stage
 examples); the parent then reopens and proves that exactly one whole verified
 state is adopted. Fault injection is off by default and cannot be enabled by the
 environment alone.
+
+The contract programs in `tests/contract/` stand beside that suite, one for each
+subject of this document: 23 programs with 187 cases, each case of its own with
+`test_contract_<subject> --case <name>`. `ctest` runs them together with the suite.
 
 ### Cross-process results
 
@@ -563,19 +573,8 @@ still-valid store after abrupt termination.
   There is no hardware integration of any kind and therefore no hardware proof.
 * **POSIX code paths are unverified.** The POSIX branch of the native layer
   (file locking, atomic replacement, directory flushing, process termination)
-  exists and is structurally complete, but it was not built or run on this host.
+  exists and compiles for Linux, but it was not run on this host.
   Portability is claimed as source-level intent, not as runtime proof.
-* **AddressSanitizer is unavailable on this host.** `-DPOWER_TOPOLOGY_ENABLE_ASAN=ON`
-  compiles every translation unit with `/fsanitize=address`, and the x86 ASan
-  runtime is present in the installation, but the **x64** runtime is not: linking
-  fails with `LNK1104: cannot open file
-  'clang_rt.asan_dynamic_runtime_thunk-x86_64.lib'` (`VC/Tools/MSVC/…/lib/x64`
-  contains no `clang_rt*` files, only `lib/x86` does). No ASan result is claimed.
-  The technically valid substitutes that were run instead: a Debug build with the
-  MSVC checked runtime and iterator debugging, a per-case `_CrtCheckMemory()`
-  heap validation, and a heap-growth comparison (`_CrtMemDifference`) across
-  repeated identical workloads that fails if any per-iteration allocation is
-  retained.
 * **Trust model.** Path handling rejects traversal, device names, reserved
   characters and reparse-point ancestors before use, but the checks are performed
   immediately before each operation: this defends against accidental substitution

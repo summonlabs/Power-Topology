@@ -4,6 +4,7 @@
 #include "child_process.hpp"
 
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 #if defined(_WIN32)
@@ -17,7 +18,8 @@
 #else
 #include <cerrno>
 #include <csignal>
-#include <cstring>
+#include <cstdlib>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -90,10 +92,6 @@ std::wstring quote_argument(const std::wstring& argument) {
   return out;
 }
 
-#else
-
-std::string quote_argument(const std::string& argument) { return argument; }
-
 #endif
 
 }  // namespace
@@ -165,21 +163,29 @@ Result<ChildProcess> ChildProcess::spawn(const std::vector<std::string>& argv,
 
   std::wstring environment_block;
   if (!extra_environment.empty()) {
-    LPWCH parent_environment = GetEnvironmentStringsW();
-    if (parent_environment != nullptr) {
-      for (const wchar_t* entry = parent_environment; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
-        environment_block.append(entry);
-        environment_block.push_back(L'\0');
-      }
-      FreeEnvironmentStringsW(parent_environment);
-    }
+    std::vector<std::wstring> names;
     for (const auto& variable : extra_environment) {
       PWR_TRY(name, to_wide(variable.first));
       PWR_TRY(value, to_wide(variable.second));
-      environment_block.append(name);
-      environment_block.push_back(L'=');
+      names.push_back(name + L'=');
+      environment_block.append(names.back());
       environment_block.append(value);
       environment_block.push_back(L'\0');
+    }
+    LPWCH parent_environment = GetEnvironmentStringsW();
+    if (parent_environment != nullptr) {
+      for (const wchar_t* entry = parent_environment; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
+        // Of two entries with one name the child would see the first: the parent's gives way.
+        bool replaced = false;
+        for (const std::wstring& name : names) {
+          replaced = replaced || _wcsnicmp(entry, name.c_str(), name.size()) == 0;
+        }
+        if (!replaced) {
+          environment_block.append(entry);
+          environment_block.push_back(L'\0');
+        }
+      }
+      FreeEnvironmentStringsW(parent_environment);
     }
     environment_block.push_back(L'\0');
   }
@@ -238,6 +244,13 @@ Result<int> ChildProcess::wait() {
     return Error(ErrorCode::InvalidArgument, "no child process");
   }
   if (!impl_->reaped) {
+    // A child that finds the pipe full waits for its reader and never exits, so its output is
+    // taken until it closes its end.
+    char buffer[4096];
+    DWORD read = 0;
+    while (ReadFile(impl_->read_pipe, buffer, static_cast<DWORD>(sizeof(buffer)), &read, nullptr) != 0) {
+      impl_->buffer.append(buffer, read);
+    }
     const DWORD status = WaitForSingleObject(impl_->process, INFINITE);
     if (status == WAIT_FAILED) {
       return Error(ErrorCode::IoError, "WaitForSingleObject failed with GetLastError=" + std::to_string(GetLastError()));
@@ -259,14 +272,15 @@ Result<void> ChildProcess::terminate() {
   if (impl_->reaped) {
     return dccp::power_topology::ok();
   }
-  impl_->terminated = true;
   // TerminateProcess is immediate and never raises Windows Error Reporting.
   if (TerminateProcess(impl_->process, 97) == 0) {
     const DWORD error = GetLastError();
     if (error != ERROR_ACCESS_DENIED) {  // already gone
       return Error(ErrorCode::IoError, "TerminateProcess failed with GetLastError=" + std::to_string(error));
     }
+    return dccp::power_topology::ok();
   }
+  impl_->terminated = true;
   return dccp::power_topology::ok();
 }
 
@@ -304,7 +318,7 @@ ChildResult ChildProcess::collect(bool force_terminate) {
   const auto status = wait();
   if (status.has_value()) {
     result.exit_code = status.value();
-    result.exited = true;
+    result.exited = !impl_->terminated;
   }
   (void)read_output();
   result.terminated = impl_->terminated;
@@ -348,8 +362,6 @@ std::string current_executable_path() {
 Result<ChildProcess> ChildProcess::spawn(const std::vector<std::string>& argv,
                                          const std::string& working_directory,
                                          const std::vector<std::pair<std::string, std::string>>& extra_environment) {
-  (void)working_directory;
-  (void)extra_environment;
   if (argv.empty()) {
     return Error(ErrorCode::InvalidArgument, "spawn requires an executable path");
   }
@@ -366,6 +378,12 @@ Result<ChildProcess> ChildProcess::spawn(const std::vector<std::string>& argv,
     dup2(pipes[1], STDOUT_FILENO);
     dup2(pipes[1], STDERR_FILENO);
     close(pipes[1]);
+    if (!working_directory.empty() && chdir(working_directory.c_str()) != 0) {
+      _exit(127);
+    }
+    for (const auto& variable : extra_environment) {
+      setenv(variable.first.c_str(), variable.second.c_str(), 1);
+    }
     std::vector<char*> raw;
     raw.reserve(argv.size() + 1);
     for (const std::string& argument : argv) {
@@ -388,9 +406,22 @@ Result<int> ChildProcess::wait() {
     return Error(ErrorCode::InvalidArgument, "no child process");
   }
   if (!impl_->reaped) {
+    // A child that finds the pipe full waits for its reader and never exits, so its output is
+    // taken until it closes its end.
+    char buffer[4096];
+    for (;;) {
+      const ssize_t taken = ::read(impl_->read_fd, buffer, sizeof(buffer));
+      if (taken > 0) {
+        impl_->buffer.append(buffer, static_cast<std::size_t>(taken));
+      } else if (taken == 0 || errno != EINTR) {
+        break;
+      }
+    }
     int status = 0;
-    if (waitpid(impl_->pid, &status, 0) < 0) {
-      return Error(ErrorCode::IoError, "waitpid failed with errno=" + std::to_string(errno));
+    while (waitpid(impl_->pid, &status, 0) < 0) {
+      if (errno != EINTR) {
+        return Error(ErrorCode::IoError, "waitpid failed with errno=" + std::to_string(errno));
+      }
     }
     impl_->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     impl_->reaped = true;
@@ -419,6 +450,12 @@ std::string ChildProcess::read_output() {
   std::string fresh;
   char buffer[4096];
   for (;;) {
+    struct pollfd waiting {};
+    waiting.fd = impl_->read_fd;
+    waiting.events = POLLIN;
+    if (::poll(&waiting, 1, 0) <= 0) {
+      break;  // nothing has been written yet
+    }
     const ssize_t read = ::read(impl_->read_fd, buffer, sizeof(buffer));
     if (read <= 0) {
       break;
@@ -441,7 +478,7 @@ ChildResult ChildProcess::collect(bool force_terminate) {
   const auto status = wait();
   if (status.has_value()) {
     result.exit_code = status.value();
-    result.exited = true;
+    result.exited = !impl_->terminated;
   }
   result.terminated = impl_->terminated;
   result.output = impl_->buffer;

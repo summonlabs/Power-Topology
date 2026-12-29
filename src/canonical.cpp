@@ -3,11 +3,13 @@
 
 #include "dccp/power_topology/canonical.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 #include "canonical_internal.hpp"
 #include "dccp/power_topology/limits.hpp"
 #include "dccp/power_topology/text.hpp"
+#include "validate_internal.hpp"
 
 namespace dccp::power_topology {
 namespace {
@@ -15,9 +17,16 @@ namespace {
 constexpr std::uint8_t kPresenceAbsent = 0;
 constexpr std::uint8_t kPresencePresent = 1;
 
+/// Canonical: refuses every value the decoder would refuse. Verbatim: writes
+/// every value as it is, which only serves to tell drafts without a canonical
+/// image from one another.
+enum class WriterMode : std::uint8_t { Canonical, Verbatim };
+
 class Writer {
  public:
-  explicit Writer(std::string& out) : out_(out) {}
+  Writer(std::string& out, WriterMode mode) : out_(out), canonical_(mode == WriterMode::Canonical) {}
+
+  bool canonical() const noexcept { return canonical_; }
 
   void u8(std::uint8_t value) {
     check(1);
@@ -37,11 +46,19 @@ class Writer {
       u8(static_cast<std::uint8_t>((value >> shift) & 0xFFu));
     }
   }
+  /// An enumeration value; `last` is the last one the decoder knows.
+  template <class Enum>
+  void enumeration(Enum value, Enum last) {
+    if (static_cast<std::uint8_t>(value) > static_cast<std::uint8_t>(last)) {
+      undefined_ = true;
+    }
+    u8(static_cast<std::uint8_t>(value));
+  }
   Result<void> bytes(std::string_view value, std::size_t max_bytes, const char* what) {
-    if (value.size() > max_bytes) {
+    if (canonical_ && value.size() > max_bytes) {
       return Error(ErrorCode::TextTooLong, std::string(what) + " exceeds the canonical bound");
     }
-    if (value.size() > limits::kMaxCanonicalStringBytes) {
+    if (canonical_ && value.size() > limits::kMaxCanonicalStringBytes) {
       return Error(ErrorCode::TextTooLong, std::string(what) + " exceeds the canonical string bound");
     }
     u32(static_cast<std::uint32_t>(value.size()));
@@ -49,12 +66,21 @@ class Writer {
     out_.append(value);
     return ok();
   }
+  Result<void> display_text(std::string_view value, std::size_t max_bytes, const char* what) {
+    PWR_TRYV(bytes(value, max_bytes, what));
+    if (canonical_ && !is_valid_display_text(value, max_bytes)) {
+      return Error(ErrorCode::TextTooLong, std::string(what) + " is not valid display text");
+    }
+    return ok();
+  }
   Result<void> digest(const Digest& value) {
     check(value.bytes().size());
     out_.append(reinterpret_cast<const char*>(value.bytes().data()), value.bytes().size());
     return ok();
   }
-  bool overflowed() const noexcept { return overflowed_; }
+  bool overflowed() const noexcept { return canonical_ && overflowed_; }
+  /// A value outside its enumeration was written; the decoder refuses it.
+  bool undefined() const noexcept { return canonical_ && undefined_; }
 
  private:
   void check(std::size_t additional) {
@@ -64,7 +90,9 @@ class Writer {
   }
 
   std::string& out_;
+  bool canonical_;
   bool overflowed_ = false;
+  bool undefined_ = false;
 };
 
 class Reader {
@@ -133,8 +161,11 @@ class Reader {
 };
 
 Result<void> write_external_ref(Writer& writer, const ExternalRef& reference) {
-  writer.u8(static_cast<std::uint8_t>(reference.kind));
+  writer.enumeration(reference.kind, ExternalRefKind::Registry);
   PWR_TRYV(writer.bytes(reference.identity, limits::kMaxExternalIdentityBytes, "external identity"));
+  if (writer.canonical() && !is_valid_external_identity(reference.identity, limits::kMaxExternalIdentityBytes)) {
+    return Error(ErrorCode::MalformedRecord, "external reference identity is malformed");
+  }
   writer.u64(reference.generation.value());
   return ok();
 }
@@ -155,7 +186,7 @@ Result<void> write_optional_voltage(Writer& writer, const std::optional<VoltageC
     return ok();
   }
   writer.u8(kPresencePresent);
-  writer.u8(static_cast<std::uint8_t>(*value));
+  writer.enumeration(*value, VoltageClass::ExtraHighVoltage);
   return ok();
 }
 
@@ -176,7 +207,7 @@ Result<std::optional<VoltageClass>> read_optional_voltage(Reader& reader) {
 
 Result<void> write_endpoint(Writer& writer, const Endpoint& endpoint) {
   PWR_TRYV(writer.bytes(endpoint.node.value(), limits::kMaxIdentifierBytes, "endpoint identity"));
-  writer.u8(static_cast<std::uint8_t>(endpoint.port));
+  writer.enumeration(endpoint.port, PortRole::Enclosed);
   return ok();
 }
 
@@ -195,9 +226,9 @@ Result<Endpoint> read_endpoint(Reader& reader) {
 
 Result<void> write_node(Writer& writer, const Node& node) {
   PWR_TRYV(writer.bytes(node.id.value(), limits::kMaxIdentifierBytes, "node identity"));
-  PWR_TRYV(writer.bytes(node.display_name, limits::kMaxDisplayNameBytes, "node display name"));
+  PWR_TRYV(writer.display_text(node.display_name, limits::kMaxDisplayNameBytes, "node display name"));
   writer.u8(static_cast<std::uint8_t>(node.kind()));
-  if (node.references.size() > limits::kMaxNodeReferences) {
+  if (writer.canonical() && node.references.size() > limits::kMaxNodeReferences) {
     return Error(ErrorCode::LimitExceeded, "node carries more external references than the canonical bound")
         .with_subject(node.id.str());
   }
@@ -209,24 +240,24 @@ Result<void> write_node(Writer& writer, const Node& node) {
   switch (node.kind()) {
     case NodeKind::UtilityFeed: {
       const auto* attributes = node.as_utility_feed();
-      writer.u8(static_cast<std::uint8_t>(attributes->feed_class));
+      writer.enumeration(attributes->feed_class, FeedClass::Dedicated);
       PWR_TRYV(write_optional_voltage(writer, attributes->nominal_voltage));
       break;
     }
     case NodeKind::Switchgear: {
       const auto* attributes = node.as_switchgear();
-      writer.u8(static_cast<std::uint8_t>(attributes->kind));
-      writer.u8(static_cast<std::uint8_t>(attributes->voltage));
+      writer.enumeration(attributes->kind, SwitchgearKind::StaticTransferSwitch);
+      writer.enumeration(attributes->voltage, VoltageClass::ExtraHighVoltage);
       break;
     }
     case NodeKind::Transformer: {
       const auto* attributes = node.as_transformer();
-      writer.u8(static_cast<std::uint8_t>(attributes->primary_class));
-      writer.u8(static_cast<std::uint8_t>(attributes->secondary_class));
+      writer.enumeration(attributes->primary_class, VoltageClass::ExtraHighVoltage);
+      writer.enumeration(attributes->secondary_class, VoltageClass::ExtraHighVoltage);
       PWR_TRYV(write_optional_voltage(writer, attributes->tertiary_class));
       if (attributes->winding.has_value()) {
         writer.u8(kPresencePresent);
-        writer.u8(static_cast<std::uint8_t>(*attributes->winding));
+        writer.enumeration(*attributes->winding, WindingConfiguration::SinglePhase);
       } else {
         writer.u8(kPresenceAbsent);
       }
@@ -234,34 +265,34 @@ Result<void> write_node(Writer& writer, const Node& node) {
     }
     case NodeKind::Ups: {
       const auto* attributes = node.as_ups();
-      writer.u8(static_cast<std::uint8_t>(attributes->topology));
+      writer.enumeration(attributes->topology, UpsTopology::Rotary);
       PWR_TRYV(write_optional_voltage(writer, attributes->voltage));
       break;
     }
     case NodeKind::Bus: {
       const auto* attributes = node.as_bus();
-      writer.u8(static_cast<std::uint8_t>(attributes->kind));
-      writer.u8(static_cast<std::uint8_t>(attributes->voltage));
+      writer.enumeration(attributes->kind, BusKind::Remote);
+      writer.enumeration(attributes->voltage, VoltageClass::ExtraHighVoltage);
       break;
     }
     case NodeKind::Pdu: {
       const auto* attributes = node.as_pdu();
-      writer.u8(static_cast<std::uint8_t>(attributes->kind));
-      writer.u8(static_cast<std::uint8_t>(attributes->voltage));
+      writer.enumeration(attributes->kind, PduKind::RemotePowerPanel);
+      writer.enumeration(attributes->voltage, VoltageClass::ExtraHighVoltage);
       break;
     }
     case NodeKind::Circuit: {
       const auto* attributes = node.as_circuit();
-      writer.u8(static_cast<std::uint8_t>(attributes->kind));
+      writer.enumeration(attributes->kind, CircuitKind::Branch);
       PWR_TRYV(write_optional_voltage(writer, attributes->voltage));
       break;
     }
     case NodeKind::TransferLink: {
       const auto* attributes = node.as_transfer_link();
-      writer.u8(static_cast<std::uint8_t>(attributes->kind));
+      writer.enumeration(attributes->kind, TransferKind::Manual);
       if (attributes->transition.has_value()) {
         writer.u8(kPresencePresent);
-        writer.u8(static_cast<std::uint8_t>(*attributes->transition));
+        writer.enumeration(*attributes->transition, TransferTransition::MakeBeforeBreak);
       } else {
         writer.u8(kPresenceAbsent);
       }
@@ -270,10 +301,14 @@ Result<void> write_node(Writer& writer, const Node& node) {
     }
     case NodeKind::LoadAttachmentPoint: {
       const auto* attributes = node.as_load_attachment_point();
-      writer.u8(static_cast<std::uint8_t>(attributes->attachment));
+      writer.enumeration(attributes->attachment, AttachmentKind::DualCorded);
       PWR_TRYV(write_external_ref(writer, attributes->consumer));
       break;
     }
+  }
+  if (writer.undefined()) {
+    return Error(ErrorCode::MalformedRecord, "node carries a value outside its enumeration")
+        .with_subject(node.id.str());
   }
   if (writer.overflowed()) {
     return Error(ErrorCode::LimitExceeded, "canonical image exceeds the configured bound");
@@ -441,21 +476,75 @@ Result<Node> read_node(Reader& reader) {
   return Node::create(std::move(id), std::move(attributes), std::move(display_name), std::move(references));
 }
 
-}  // namespace
-
-Result<std::string> encode_topology(const TopologyHeader& header, const std::vector<Node>& nodes,
-                                    const std::vector<Edge>& edges, const std::vector<RedundancyGroup>& groups,
-                                    const std::vector<Alias>& aliases,
-                                    const std::vector<ExclusivityConstraint>& constraints) {
-  if (nodes.size() > limits::kMaxNodeCount || edges.size() > limits::kMaxEdgeCount ||
-      groups.size() > limits::kMaxRedundancyGroupCount || aliases.size() > limits::kMaxAliasCount ||
-      constraints.size() > limits::kMaxExclusivityConstraintCount) {
-    return Error(ErrorCode::LimitExceeded, "table exceeds the canonical bound");
+/// True when the tables are what internal::canonicalize_tables produces: sorted,
+/// and every reference spelled with the identity of its node, never an alias.
+bool tables_are_canonical(const std::vector<Node>& nodes, const std::vector<Edge>& edges,
+                          const std::vector<RedundancyGroup>& groups, const std::vector<Alias>& aliases,
+                          const std::vector<ExclusivityConstraint>& constraints) {
+  const auto by_id = [](const auto& lhs, const auto& rhs) { return lhs.id < rhs.id; };
+  const auto by_connection = [](const Edge& lhs, const Edge& rhs) {
+    if (lhs.kind != rhs.kind) {
+      return lhs.kind < rhs.kind;
+    }
+    if (lhs.from != rhs.from) {
+      return lhs.from < rhs.from;
+    }
+    if (lhs.to != rhs.to) {
+      return lhs.to < rhs.to;
+    }
+    return lhs.id < rhs.id;
+  };
+  if (!std::is_sorted(nodes.begin(), nodes.end(), by_id) ||
+      !std::is_sorted(edges.begin(), edges.end(), by_connection) ||
+      !std::is_sorted(groups.begin(), groups.end(), by_id) ||
+      !std::is_sorted(aliases.begin(), aliases.end(), by_id) ||
+      !std::is_sorted(constraints.begin(), constraints.end(), by_id)) {
+    return false;
   }
+  if (aliases.empty()) {
+    return true;
+  }
+  const auto contains = [](const auto& table, std::string_view identity) {
+    const auto found = std::lower_bound(table.begin(), table.end(), identity,
+                                        [](const auto& row, std::string_view key) { return row.id.value() < key; });
+    return found != table.end() && found->id.value() == identity;
+  };
+  const auto names_alias = [&](const NodeId& identity) {
+    return contains(aliases, identity.value()) && !contains(nodes, identity.value());
+  };
+  for (const Edge& edge : edges) {
+    if (names_alias(edge.from.node) || names_alias(edge.to.node)) {
+      return false;
+    }
+  }
+  for (const RedundancyGroup& group : groups) {
+    for (const RedundancyMember& member : group.members) {
+      if (names_alias(member.node)) {
+        return false;
+      }
+    }
+  }
+  for (const ExclusivityConstraint& constraint : constraints) {
+    for (const Endpoint& member : constraint.members) {
+      if (names_alias(member.node)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
+Result<std::string> write_image(WriterMode mode, const TopologyHeader& header, const std::vector<Node>& nodes,
+                                const std::vector<Edge>& edges, const std::vector<RedundancyGroup>& groups,
+                                const std::vector<Alias>& aliases,
+                                const std::vector<ExclusivityConstraint>& constraints) {
   std::string out;
   out.reserve(1024 + nodes.size() * 64 + edges.size() * 48);
-  Writer writer(out);
+  Writer writer(out, mode);
+  if (writer.canonical() && header.schema_version != kCanonicalSchemaVersion) {
+    return Error(ErrorCode::UnsupportedSchemaVersion, "the encoder writes no other schema version")
+        .with_subject(std::to_string(header.schema_version));
+  }
 
   writer.u16(header.schema_version);
   writer.u16(0);  // explicit alignment/reserved word, always zero
@@ -463,9 +552,9 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
   writer.u64(header.parent_generation.value());
   PWR_TRYV(writer.digest(header.parent_digest));
   PWR_TRYV(write_external_ref(writer, header.facility));
-  PWR_TRYV(writer.bytes(header.provenance.producer, limits::kMaxProducerBytes, "provenance producer"));
-  writer.u8(static_cast<std::uint8_t>(header.provenance.origin));
-  PWR_TRYV(writer.bytes(header.provenance.witness, limits::kMaxWitnessBytes, "provenance witness"));
+  PWR_TRYV(writer.display_text(header.provenance.producer, limits::kMaxProducerBytes, "provenance producer"));
+  writer.enumeration(header.provenance.origin, ProvenanceOrigin::Recovered);
+  PWR_TRYV(writer.display_text(header.provenance.witness, limits::kMaxWitnessBytes, "provenance witness"));
   if (header.provenance.source_reference.has_value()) {
     writer.u8(kPresencePresent);
     PWR_TRYV(write_external_ref(writer, *header.provenance.source_reference));
@@ -473,6 +562,9 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
     writer.u8(kPresenceAbsent);
   }
   writer.u64(header.provenance.authority_epoch.value());
+  if (writer.undefined()) {
+    return Error(ErrorCode::MalformedRecord, "the header carries a value outside its enumeration");
+  }
 
   writer.u32(static_cast<std::uint32_t>(nodes.size()));
   for (const Node& node : nodes) {
@@ -482,16 +574,20 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
   writer.u32(static_cast<std::uint32_t>(edges.size()));
   for (const Edge& edge : edges) {
     PWR_TRYV(writer.bytes(edge.id.value(), limits::kMaxIdentifierBytes, "edge identity"));
-    writer.u8(static_cast<std::uint8_t>(edge.kind));
+    writer.enumeration(edge.kind, EdgeKind::Contains);
     PWR_TRYV(write_endpoint(writer, edge.from));
     PWR_TRYV(write_endpoint(writer, edge.to));
+    if (writer.undefined()) {
+      return Error(ErrorCode::MalformedRecord, "edge carries a value outside its enumeration")
+          .with_subject(edge.id.str());
+    }
   }
 
   writer.u32(static_cast<std::uint32_t>(groups.size()));
   for (const RedundancyGroup& group : groups) {
     PWR_TRYV(writer.bytes(group.id.value(), limits::kMaxIdentifierBytes, "group identity"));
-    writer.u8(static_cast<std::uint8_t>(group.scheme));
-    PWR_TRYV(writer.bytes(group.display_name, limits::kMaxDisplayNameBytes, "group display name"));
+    writer.enumeration(group.scheme, RedundancyScheme::DistributedRedundant);
+    PWR_TRYV(writer.display_text(group.display_name, limits::kMaxDisplayNameBytes, "group display name"));
     std::uint8_t flags = 0;
     if (group.require_distinct_failure_domains) {
       flags |= 0x01u;
@@ -500,6 +596,9 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
       flags |= 0x02u;
     }
     writer.u8(flags);
+    if (writer.canonical() && group.members.size() > limits::kMaxGroupMemberCount) {
+      return Error(ErrorCode::LimitExceeded, "redundancy group exceeds the member bound").with_subject(group.id.str());
+    }
     writer.u32(static_cast<std::uint32_t>(group.members.size()));
     for (const RedundancyMember& member : group.members) {
       PWR_TRYV(writer.bytes(member.node.value(), limits::kMaxIdentifierBytes, "group member identity"));
@@ -510,6 +609,10 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
       } else {
         writer.u8(kPresenceAbsent);
       }
+    }
+    if (writer.undefined()) {
+      return Error(ErrorCode::MalformedRecord, "redundancy group carries a value outside its enumeration")
+          .with_subject(group.id.str());
     }
   }
 
@@ -522,21 +625,60 @@ Result<std::string> encode_topology(const TopologyHeader& header, const std::vec
   writer.u32(static_cast<std::uint32_t>(constraints.size()));
   for (const ExclusivityConstraint& constraint : constraints) {
     PWR_TRYV(writer.bytes(constraint.id.value(), limits::kMaxIdentifierBytes, "constraint identity"));
-    PWR_TRYV(writer.bytes(constraint.display_name, limits::kMaxDisplayNameBytes, "constraint display name"));
+    PWR_TRYV(writer.display_text(constraint.display_name, limits::kMaxDisplayNameBytes, "constraint display name"));
+    if (writer.canonical() && constraint.members.size() > limits::kMaxExclusivityMemberCount) {
+      return Error(ErrorCode::LimitExceeded, "exclusivity constraint exceeds the member bound")
+          .with_subject(constraint.id.str());
+    }
     writer.u32(constraint.max_energized);
     writer.u32(static_cast<std::uint32_t>(constraint.members.size()));
     for (const Endpoint& member : constraint.members) {
       PWR_TRYV(write_endpoint(writer, member));
     }
+    if (writer.undefined()) {
+      return Error(ErrorCode::MalformedRecord, "exclusivity constraint carries a value outside its enumeration")
+          .with_subject(constraint.id.str());
+    }
   }
 
-  if (writer.overflowed() || out.size() > limits::kMaxGenerationBytes) {
+  if (writer.overflowed()) {
     return Error(ErrorCode::LimitExceeded, "canonical image exceeds the configured bound");
   }
   return out;
 }
 
+}  // namespace
+
+Result<std::string> encode_topology(const TopologyHeader& header, const std::vector<Node>& nodes,
+                                    const std::vector<Edge>& edges, const std::vector<RedundancyGroup>& groups,
+                                    const std::vector<Alias>& aliases,
+                                    const std::vector<ExclusivityConstraint>& constraints) {
+  if (nodes.size() > limits::kMaxNodeCount || edges.size() > limits::kMaxEdgeCount ||
+      groups.size() > limits::kMaxRedundancyGroupCount || aliases.size() > limits::kMaxAliasCount ||
+      constraints.size() > limits::kMaxExclusivityConstraintCount) {
+    return Error(ErrorCode::LimitExceeded, "table exceeds the canonical bound");
+  }
+  if (tables_are_canonical(nodes, edges, groups, aliases, constraints)) {
+    return write_image(WriterMode::Canonical, header, nodes, edges, groups, aliases, constraints);
+  }
+  TopologyDraft draft;
+  draft.nodes = nodes;
+  draft.edges = edges;
+  draft.groups = groups;
+  draft.aliases = aliases;
+  draft.constraints = constraints;
+  internal::CanonicalTables tables;
+  internal::canonicalize_tables(draft, tables);
+  return write_image(WriterMode::Canonical, header, tables.nodes, tables.edges, tables.groups, tables.aliases,
+                     tables.constraints);
+}
+
 namespace internal {
+
+Result<std::string> encode_verbatim(const TopologyHeader& header, const CanonicalTables& tables) {
+  return write_image(WriterMode::Verbatim, header, tables.nodes, tables.edges, tables.groups, tables.aliases,
+                     tables.constraints);
+}
 
 Result<DecodedImage> decode_image(std::string_view bytes) {
   if (bytes.empty()) {
@@ -703,6 +845,11 @@ Result<DecodedImage> decode_image(std::string_view bytes) {
   if (!reader.exhausted()) {
     return Error(ErrorCode::MalformedRecord, "canonical image has trailing bytes")
         .with_subject(std::to_string(reader.left()));
+  }
+  // Sorting it here would give the generation a digest that is not the one of
+  // the image it was read from.
+  if (!tables_are_canonical(image.nodes, image.edges, image.groups, image.aliases, image.constraints)) {
+    return Error(ErrorCode::MalformedRecord, "canonical image is not in canonical order");
   }
   return image;
 }

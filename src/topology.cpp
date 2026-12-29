@@ -4,6 +4,7 @@
 #include "dccp/power_topology/topology.hpp"
 
 #include <algorithm>
+#include <locale>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,11 @@ std::optional<std::uint32_t> index_of_identity(const std::vector<std::pair<std::
 
 Result<Topology> Topology::create(TopologyGeneration generation, TopologyGeneration parent_generation,
                                   const Digest& parent_digest, const TopologyDraft& draft) {
+  return build(generation, parent_generation, parent_digest, draft, false);
+}
+
+Result<Topology> Topology::build(TopologyGeneration generation, TopologyGeneration parent_generation,
+                                 const Digest& parent_digest, const TopologyDraft& draft, bool stored) {
   if (!generation.published()) {
     return Error(ErrorCode::InvalidArgument, "a published generation must be at least 1");
   }
@@ -62,7 +68,7 @@ Result<Topology> Topology::create(TopologyGeneration generation, TopologyGenerat
   internal::canonicalize_tables(draft, tables);
 
   ValidationReport report;
-  internal::validate_tables(tables, draft, report);
+  internal::validate_tables(tables, draft, report, stored);
   if (!report.valid()) {
     const ValidationIssue& primary = *report.primary();
     return Error(primary.code, primary.message).with_subject(primary.subject);
@@ -88,34 +94,8 @@ Result<Topology> Topology::create(TopologyGeneration generation, TopologyGenerat
   topology.out_edge_index_ = std::move(out_edge_index);
   topology.in_edge_index_ = std::move(in_edge_index);
 
-  topology.node_lookup_.reserve(topology.nodes_.size());
-  for (std::size_t index = 0; index < topology.nodes_.size(); ++index) {
-    topology.node_lookup_.emplace_back(topology.nodes_[index].id.str(), static_cast<std::uint32_t>(index));
-  }
-  std::sort(topology.node_lookup_.begin(), topology.node_lookup_.end(),
-            [](const std::pair<std::string, std::uint32_t>& lhs,
-               const std::pair<std::string, std::uint32_t>& rhs) { return lhs.first < rhs.first; });
-  topology.alias_lookup_.reserve(topology.aliases_.size());
-  for (const Alias& alias : topology.aliases_) {
-    const auto target = index_of_spelling(topology.node_lookup_, alias.target.value());
-    if (target.has_value()) {
-      topology.alias_lookup_.emplace_back(alias.id.str(), *target);
-    } else {
-      // A chained alias: resolve the target alias, then its node.
-      for (const Alias& candidate : topology.aliases_) {
-        if (candidate.id.value() == alias.target.value()) {
-          const auto chained = index_of_spelling(topology.node_lookup_, candidate.target.value());
-          if (chained.has_value()) {
-            topology.alias_lookup_.emplace_back(alias.id.str(), *chained);
-          }
-          break;
-        }
-      }
-    }
-  }
-  std::sort(topology.alias_lookup_.begin(), topology.alias_lookup_.end(),
-            [](const std::pair<std::string, std::uint32_t>& lhs,
-               const std::pair<std::string, std::uint32_t>& rhs) { return lhs.first < rhs.first; });
+  topology.node_lookup_ = std::move(tables.node_lookup);
+  topology.alias_lookup_ = std::move(tables.alias_lookup);
   topology.edge_lookup_.reserve(topology.edges_.size());
   for (std::size_t index = 0; index < topology.edges_.size(); ++index) {
     topology.edge_lookup_.emplace_back(topology.edges_[index].id, static_cast<std::uint32_t>(index));
@@ -218,7 +198,10 @@ const ExclusivityConstraint* Topology::find_constraint(const ExclusivityConstrai
 }
 
 std::span<const EdgeId> Topology::out_edges(const NodeId& node) const noexcept {
-  const auto index = index_of_identity(node_lookup_, node);
+  auto index = index_of_identity(node_lookup_, node);
+  if (!index.has_value()) {
+    index = index_of_identity(alias_lookup_, node);
+  }
   if (!index.has_value()) {
     return {};
   }
@@ -228,7 +211,10 @@ std::span<const EdgeId> Topology::out_edges(const NodeId& node) const noexcept {
 }
 
 std::span<const EdgeId> Topology::in_edges(const NodeId& node) const noexcept {
-  const auto index = index_of_identity(node_lookup_, node);
+  auto index = index_of_identity(node_lookup_, node);
+  if (!index.has_value()) {
+    index = index_of_identity(alias_lookup_, node);
+  }
   if (!index.has_value()) {
     return {};
   }
@@ -258,6 +244,11 @@ std::vector<NodeId> Topology::structural_sources() const {
         break;
       }
     }
+    // A tie conducts in both directions, whichever end it was written from.
+    for (std::size_t cursor = out_edge_index_[index]; !has_upstream && cursor < out_edge_index_[index + 1]; ++cursor) {
+      const Edge* edge = find_edge(out_edges_[cursor]);
+      has_upstream = edge != nullptr && edge->kind == EdgeKind::Tie;
+    }
     if (!has_upstream) {
       result.push_back(nodes_[index].id);
     }
@@ -284,11 +275,12 @@ Result<Topology> Topology::decode(std::string_view bytes) {
   draft.groups = std::move(image.groups);
   draft.aliases = std::move(image.aliases);
   draft.constraints = std::move(image.constraints);
-  return create(image.header.generation, image.header.parent_generation, image.header.parent_digest, draft);
+  return build(image.header.generation, image.header.parent_generation, image.header.parent_digest, draft, true);
 }
 
 std::string Topology::render_text() const {
   std::ostringstream out;
+  out.imbue(std::locale::classic());  // a program with a locale of its own gets the same text
   out << "generation " << header_.generation.value() << "\n";
   out << "parent " << header_.parent_generation.value() << "\n";
   out << "parent-digest " << header_.parent_digest.to_hex() << "\n";

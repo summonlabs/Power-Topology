@@ -12,12 +12,8 @@
 // Nothing here is a capability claim: a retained generation is evidence about
 // what was published, never about what is energized.
 //
-// One library observation is reported rather than hidden. Store::verify() with
-// deep=true walks the retained generations newest-first and compares a
-// generation's *parent* against its *successor*, so VerifyReport::chain_verified
-// is false whenever more than one generation is retained. This program therefore
-// checks the parent chain itself, from the parent digests the store returns, and
-// prints both answers side by side with the digests as evidence.
+// The parent chain is checked twice: by the store, and by this program from the
+// parent digests the store returns.
 
 #include <cstddef>
 #include <cstdint>
@@ -169,15 +165,31 @@ std::string document(std::uint32_t revision) {
   return out;
 }
 
+/// Removes the store an earlier run of this program left behind. Nothing else is touched: whatever other
+/// content the folder has makes Store::create refuse it.
+void remove_own_store(const std::string& root, const StoreId& store_id) {
+  StoreOptions options;
+  options.root = root;
+  options.mode = StoreMode::ReadOnly;
+  {
+    const auto existing = Store::open(options);
+    if (!existing.has_value() || existing.value().store_id() != store_id) {
+      return;
+    }
+  }
+  std::error_code ignored;
+  for (const std::string_view name :
+       {"manifest", "manifest.prev", "floor", "lock", "generations", "idem", "staging", "quarantine"}) {
+    std::filesystem::remove_all(std::filesystem::path(root) / name, ignored);
+  }
+}
+
 int run(const std::string& root) {
   using namespace dccp::power_topology;
 
   std::cout << "power_topology " << version_string() << " - durable_store example\n";
   std::cout << "boundary: " << systems_boundary() << '\n';
   std::cout << "store root: " << root << '\n';
-
-  std::error_code ignored;
-  std::filesystem::remove_all(root, ignored);
 
   StoreOptions options;
   options.root = root;
@@ -193,6 +205,7 @@ int run(const std::string& root) {
     fail("static inputs", "the embedded store identity or facility reference is not valid");
     return 1;
   }
+  remove_own_store(root, parsed_store_id.value());
 
   section("1. create a store with a three-generation retention window");
   auto created = Store::create(options, parsed_store_id.value(), parsed_facility.value());
@@ -291,7 +304,7 @@ int run(const std::string& root) {
         index == 0 ? entry.is_head
                    : (entries[index - 1].parent_generation == entry.generation &&
                       entries[index - 1].parent_digest == entry.digest);
-    if (!link_ok) {
+    if (!link_ok || !entry.chain_verified) {
       independent_chain_ok = false;
     }
     std::cout << "    generation=" << entry.generation.value() << " parent=" << entry.parent_generation.value()
@@ -353,6 +366,7 @@ int run(const std::string& root) {
     std::cout << "    finding " << to_token(finding.severity) << " " << finding.code << " [" << finding.subject
               << "] " << finding.detail << '\n';
   }
+  check(report.ok(), "verify reports the store healthy");
   check(report.head_verified, "the head payload verifies against the committed manifest");
   check(report.manifest_verified, "the committed manifest matches the open handle");
   check(report.floor_verified, "the durable generation floor is consistent with the head");
@@ -361,13 +375,7 @@ int run(const std::string& root) {
   check(report.canonical_fixed_point_verified, "decode -> re-encode reproduces each digest");
   check(report.staged_residue_found == 0 && report.orphan_generations_found == 0,
         "no staging residue and no uncommitted generation was left behind");
-  if (report.chain_verified) {
-    std::cout << "  the library's own deep chain check agrees with the parent-digest links printed above\n";
-  } else {
-    std::cout << "  NOTE: VerifyReport::chain_verified is false while every retained file links correctly to\n";
-    std::cout << "        its newer neighbour through parent_digest (checked above from the returned values).\n";
-    std::cout << "        Both answers are printed here; neither is hidden.\n";
-  }
+  check(report.chain_verified, "the deep chain check agrees with the parent-digest links printed above");
   check(independent_chain_ok, "the store's parent chain is intact when read directly from the store");
 
   section("7. diff generation 1 against generation 3");
@@ -434,6 +442,8 @@ int run(const std::string& root) {
       std::cout << " " << entry.generation.value();
     }
     std::cout << '\n';
+  } else {
+    fail("Store::history", revised_history.error().to_string());
   }
 
   const auto generation_one = store.load(TopologyGeneration(1));
